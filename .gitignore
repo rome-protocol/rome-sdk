@@ -1,0 +1,7 @@
+target/
+.idea
+.env
+.DS_Store
+*.log
+.secrets/
+*keypair*.json

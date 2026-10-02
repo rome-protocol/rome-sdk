@@ -1,0 +1,47 @@
+[package]
+name = "rome-jito-bundler"
+version = "0.1.0"
+edition = "2021"
+license-file = "../LICENSE"
+publish = false
+
+[dependencies]
+solana-sdk = { workspace = true }
+solana-system-interface = { workspace = true, features = ["bincode"] }
+async-trait = { workspace = true }
+bincode = { workspace = true }
+reqwest = { workspace = true, features = ["json"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "rt"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+rand = { workspace = true }
+bs58 = { workspace = true }
+url = { workspace = true }
+rome-solana = { workspace = true }
+rome-obs = { workspace = true, optional = true }
+
+[dev-dependencies]
+wiremock = "0.6"
+tokio = { workspace = true, features = ["full", "test-util"] }
+# `anyhow` for the builder-pattern examples (cardo_compose, compound_liquidate,
+# metahook_callback) which use `?` on heterogeneous error types.
+anyhow = { workspace = true }
+# Live-cluster integration tests (`tests/local_cluster_e2e.rs`, `#[ignore]`)
+# use the async RPC client to airdrop ephemeral keypairs and fetch a recent
+# blockhash on the dedicated test VM. Pulled only as a dev-dep so the
+# crate's main build graph stays free of the heavyweight solana-client tree.
+solana-client = { workspace = true }
+solana-commitment-config = { workspace = true }
+
+[features]
+default = ["metrics"]
+# `metrics` enables six Prometheus metrics on the bundle submit/await path.
+# Pulls `rome-obs` with its `prometheus` feature so we can register against
+# the default Prometheus registry (services scrape via `rome_obs::prom::gather_text`).
+metrics = ["rome-obs/prometheus"]
+# Forwards rome-solana's (and transitively rome-evm's) network feature so the
+# crate builds/tests standalone: `cargo test -p rome-jito-bundler --features ci`.
+ci = ["rome-solana/ci"]

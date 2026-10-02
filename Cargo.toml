@@ -1,0 +1,133 @@
+[workspace]
+members = ["rome-sdk", "rome-solana", "rome-utils", "rome-evm-client", "rome-obs", "rome-meteora", "rome-meta-hook", "rome-jito-bundler"]
+resolver = "2"
+
+[workspace.dependencies]
+# Error handling
+anyhow = "1.0.86"
+backoff = "0.4.0"
+thiserror = "1.0.63"
+# Logging
+tracing = "0.1.40"
+tracing-subscriber = "0.3.18"
+# Cli
+clap = { version = "4.5.11", features = ["derive"] }
+# HTTP Client
+reqwest = { version =  "0.12.0", features = ["json"] }
+# Server
+tokio = { version = "1.39.2", features = ["full"] }
+tokio-tungstenite = "0.23.1"
+async-trait = "0.1.81"
+tokio-util = "0.7.11"
+jsonwebtoken = "9.3.0"
+# Time
+chrono = { version = "0.4.38", features = ["serde"] }
+# Serialization and deserialization
+serde = { version = "1.0.204", features = ["derive"] }
+serde_json = "1.0.122"
+serde_yaml = "0.9.34"
+rlp = { version = "0.5.2", features = ["derive"] }
+hex = "0.4.3"
+rayon = "1.10"
+bincode = "1.3.3"
+base64 = "0.22.1"
+# Evm
+ethnum = { version = "1.5.0", default-features = false, features = ["serde"] }
+#Solana
+solana-sdk = "=4.0.1"
+solana-client = "=4.2.1"
+solana-pubsub-client = "=4.2.1"
+solana-program-test = { version = "=4.2.1", features = ["agave-unstable-api"]  }
+solana-transaction-status = { version = "=4.2.1", features = ["agave-unstable-api"] }
+solana-commitment-config = "=3.1.1"
+solana-packet = { version = "=4.2.0" }
+solana-address-lookup-table-interface = { version = "3.0.0" }
+solana-compute-budget-interface = { version = "3.0.0" }
+solana-compute-budget = { version = "=4.2.1" }
+solana-message = { version = "=4.4.1" }
+solana-transaction-context = { version = "=4.2.1" }
+solana-system-interface = { version = "=2.0.0" }
+solana-loader-v3-interface = "6.1.0"
+solana-sdk-ids = "3.0.0"
+spl-token-2022-interface = { version = "2.1.0"}
+spl-token-metadata-interface = { version = "0.8.0" }
+spl-token-interface = "2.0.0"
+spl-associated-token-account-interface = "2.0.0"
+spl-token = "9.0.0"
+solana-program-pack = "3.0.0"
+anchor-lang = "0.32.1"
+solana-address = "2.2.0"
+solana-bincode = "=3.1.0"
+solana-svm-log-collector = "=4.2.1"
+solana-ed25519-program = "=3.0.0"
+ed25519-dalek = "=2.2.0"
+mollusk-svm = { version = "=0.15.0"}
+
+tarpc = "0.29.0"
+
+# Price feed
+mpl-token-metadata = "5.1.0"
+pyth-hermes-client = { git = "https://github.com/rome-protocol/rome-hermes.git" }
+
+# Kafka
+kafka = "0.10.0"
+
+# Compression (emulator client)
+flate2 = "1.0.30"
+
+# Self dependencies
+rome-solana = { path = "rome-solana" }
+rome-utils = { path = "rome-utils" }
+rome-evm-client = { path = "rome-evm-client",  default-features = false}
+rome-obs = {path = "rome-obs"}
+rome-meteora = {path = "rome-meteora"}
+rome-jito-bundler = { path = "rome-jito-bundler", default-features = false }
+
+# Base58 codec (used by rome-jito-bundler for sendBundle payload encoding).
+bs58 = "0.5"
+
+# Other utilities
+futures-util = { version = "0.3.30", features = ["sink", "tokio-io"] }
+futures = "0.3.30"
+dotenv = "0.15.0"
+url = { version = "2.5.2", features = ["serde"] }
+rand = "0.8.5"
+jsonrpsee-core = "0.24.1"
+bigdecimal = { version = "0.4.7", features = ["serde", "serde_json"] }
+
+# Postgres (rome-evm-client indexer)
+diesel = { version = "2.2.4", features = ["postgres", "r2d2", "serde_json"] }
+diesel-derive-enum = {  version = "2.1.0", features = ["postgres"] }
+r2d2 = "0.8.10"
+
+# Otel
+opentelemetry = "0.22.0"
+opentelemetry-otlp = "0.15.0"
+opentelemetry_sdk = "0.22.1"
+
+# Tracing
+tracing-opentelemetry = "0.23.0"
+
+# Ethers
+ethers = "2.0.14"
+rome-evm = { path = "../rome-evm/program", default-features = false }
+emulator = { path = "../rome-evm/emulator", default-features = false }
+mollusk = { path = "../mollusk" }
+crossbeam-channel = "0.5.15"
+
+elf = {version = "0.8.0"}
+goblin = "0.10.2"
+scroll = "0.13.0"
+
+[patch.crates-io.curve25519-dalek]
+git ="https://github.com/rome-protocol/curve25519-dalek"
+branch = "rustls-dep-hell-1-18"
+
+# Host-only: restores GetSysvar for off-chain builds (the Rome EVM emulator) on the
+# Agave 4.x crate line, where upstream solana-get-sysvar fails closed with
+# UnsupportedSysvar off-chain. The target_os = "solana" branch is byte-for-byte
+# upstream — on-chain program behavior is unaffected. See
+# https://github.com/rome-protocol/solana-get-sysvar
+[patch.crates-io.solana-get-sysvar]
+git = "https://github.com/rome-protocol/solana-get-sysvar"
+branch = "host-sysvar-registry"

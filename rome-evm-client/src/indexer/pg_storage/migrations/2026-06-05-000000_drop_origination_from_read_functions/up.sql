@@ -1,0 +1,91 @@
+-- Read paths now hydrate tx identity directly from canonical `tx_hash` +
+-- stored `from_address`; `origination` is no longer surfaced by the SQL read
+-- functions.
+
+DROP FUNCTION IF EXISTS get_transaction(VARCHAR(66));
+CREATE FUNCTION get_transaction(tx_hash_val VARCHAR(66))
+    RETURNS TABLE (
+        slot_number BIGINT,
+        rlp BYTEA,
+        tx_result JSONB,
+        receipt_params JSONB,
+        from_address VARCHAR(42)
+    )
+AS $$
+BEGIN
+    RETURN QUERY
+        SELECT
+            etr.slot_number,
+            et.rlp,
+            etr.tx_result,
+            etr.receipt_params,
+            et.from_address
+        FROM evm_tx et
+        INNER JOIN evm_tx_result etr
+            ON et.tx_hash = etr.tx_hash
+        WHERE et.tx_hash = tx_hash_val;
+END;
+$$ LANGUAGE plpgsql;
+
+------------------------------------------------------------------------------------------------------------------------
+
+DROP FUNCTION IF EXISTS get_block_receipts_data(BIGINT);
+CREATE FUNCTION get_block_receipts_data(block_number_value BIGINT)
+    RETURNS TABLE (
+        tx_hash VARCHAR(66),
+        rlp BYTEA,
+        tx_result JSONB,
+        receipt_params JSONB,
+        from_address VARCHAR(42)
+    )
+AS $$
+BEGIN
+    RETURN QUERY
+        SELECT
+            ebt.tx_hash,
+            et.rlp,
+            etr.tx_result,
+            etr.receipt_params,
+            et.from_address
+        FROM eth_block eb
+        INNER JOIN eth_block_txs ebt
+            ON ebt.slot_number = eb.slot_number AND ebt.slot_block_idx = eb.slot_block_idx
+        INNER JOIN evm_tx_result etr
+            ON etr.slot_number = eb.slot_number AND etr.tx_hash = ebt.tx_hash
+        INNER JOIN evm_tx et
+            ON et.tx_hash = etr.tx_hash
+        WHERE (eb.params).number = block_number_value
+          AND etr.receipt_params IS NOT NULL
+        ORDER BY ebt.tx_idx;
+END;
+$$ LANGUAGE plpgsql;
+
+------------------------------------------------------------------------------------------------------------------------
+
+DROP FUNCTION IF EXISTS get_block_transactions(BIGINT);
+CREATE FUNCTION get_block_transactions(block_number_value BIGINT)
+    RETURNS TABLE (
+        tx_hash VARCHAR(66),
+        rlp BYTEA,
+        receipt_params JSONB,
+        from_address VARCHAR(42)
+    )
+AS $$
+BEGIN
+    RETURN QUERY
+        SELECT
+            ebt.tx_hash,
+            et.rlp,
+            etr.receipt_params,
+            et.from_address
+        FROM eth_block eb
+        INNER JOIN eth_block_txs ebt
+            ON ebt.slot_number = eb.slot_number AND ebt.slot_block_idx = eb.slot_block_idx
+        INNER JOIN evm_tx_result etr
+            ON etr.slot_number = eb.slot_number AND etr.tx_hash = ebt.tx_hash
+        INNER JOIN evm_tx et
+            ON et.tx_hash = etr.tx_hash
+        WHERE (eb.params).number = block_number_value
+        ORDER BY ebt.tx_idx;
+END;
+$$ LANGUAGE plpgsql;

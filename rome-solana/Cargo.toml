@@ -1,0 +1,75 @@
+[package]
+name = "rome-solana"
+version = "0.1.0"
+edition = "2021"
+license-file = "../LICENSE"
+publish = false
+
+[features]
+# Backend-selection features (in-process vs. emulator-rpc), mirroring
+# rome-evm-client's split. `emulator-inproc` is today's in-process
+# `emulator::*` / `rome_evm::*` dispatch (Tracker::wei, SolanaRpcClient's
+# AccountStorage-returning accessor). `emulator-rpc` targets the standalone
+# emulator RPC service; not every call site has an RPC-backend counterpart
+# yet, so those stay behind `emulator-inproc` with a `TODO(emulator-rpc):`
+# marker.
+default = ["emulator-inproc"]
+emulator-inproc = ["dep:emulator", "dep:rome-evm"]
+emulator-rpc = []
+
+# Forwards rome-evm's network feature so rome-solana builds/tests standalone
+# (`cargo test -p rome-solana --features ci`). Mirrors rome-evm-client's `ci`.
+# Each also pulls in `emulator-inproc` since no consumer site has migrated
+# onto an RPC-backend equivalent yet.
+ci = ["emulator-inproc", "rome-evm/ci"]
+testnet = ["emulator-inproc", "rome-evm/testnet"]
+mainnet = ["emulator-inproc", "rome-evm/mainnet"]
+
+[dependencies]
+bincode = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true } 
+anyhow = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+kafka = { workspace = true }
+url = { workspace = true }
+rome-utils = { workspace = true }
+futures-util = { workspace = true }
+
+async-trait.workspace = true
+
+solana-client = { workspace = true }
+solana-pubsub-client = { workspace = true }
+solana-sdk = { workspace = true }
+solana-transaction-status = { workspace = true }
+solana-compute-budget-interface = { workspace = true }
+solana-compute-budget = { workspace = true }
+solana-packet = { workspace = true }
+solana-commitment-config = { workspace = true }
+solana-address-lookup-table-interface = { workspace = true }
+solana-message = { workspace = true }
+thiserror = { workspace = true }
+
+
+# tracker
+ethers = { workspace = true }
+emulator = { workspace = true, optional = true }
+rome-evm = { workspace = true, default-features = false, optional = true }
+rome-obs = { workspace = true }
+
+[dev-dependencies]
+# B3a live-substrate proof (examples/v1_wire_smoke.rs): needs a System-program
+# instruction builder (rome-evm isn't deployed on the target validator) and
+# the deprecation-free `solana-transaction` path to `TransactionVersion` for
+# decoding the fetched tx back. Pinned to the exact versions already resolved
+# transitively elsewhere in the workspace (see Cargo.lock).
+solana-system-interface = { workspace = true }
+solana-transaction = "=4.1.6"
+tracing-subscriber = { workspace = true }
+# B4 (spec H): pins the wincode round-trip test to the SAME wire codec
+# `solana-rpc-client`'s `serialize_and_encode` uses for an outgoing tx
+# (`wincode::serialize`) — already in Cargo.lock via solana-rpc-client
+# 4.2.1 / solana-transaction 4.1.6, so this adds no new resolution.
+wincode = "=0.5.5"

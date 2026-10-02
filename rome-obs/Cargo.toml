@@ -1,0 +1,42 @@
+[package]
+name = "rome-obs"
+version = "0.1.0"
+edition = "2021"
+license-file = "../LICENSE"
+publish = false
+
+[features]
+default = []
+# Pull-based Prometheus metrics. Services that enable this feature can
+# register metrics against the default Prometheus registry via the re-exported
+# `rome_obs::prometheus` crate and serve them over HTTP via
+# `rome_obs::prom::gather_text`.
+prometheus = ["dep:prometheus"]
+# No-op: this crate has no rome-evm dependency. Present so
+# `cargo test -p <crate> --features ci` works uniformly across the workspace.
+ci = []
+
+[dependencies]
+## otel
+opentelemetry = { workspace = true, features = ["metrics"] }
+opentelemetry-otlp = { workspace = true, features = ["metrics"] }
+opentelemetry_sdk = { workspace = true, features = ["metrics", "rt-tokio"] }
+
+## tracing
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = [ "fmt", "registry", "env-filter" ] }
+tracing-opentelemetry = { workspace = true }
+backoff = { workspace = true }
+
+## prometheus (pull-based exporter; opt-in via `prometheus` feature)
+prometheus = { version = "0.13", optional = true }
+
+## url
+url = { workspace = true }
+
+## serde
+serde = { workspace = true, features = ["derive"] }
+
+#tokio
+tokio = { workspace = true}
+

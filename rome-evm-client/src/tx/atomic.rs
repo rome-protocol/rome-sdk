@@ -1,0 +1,567 @@
+use {
+    super::TxBuilder,
+    crate::{
+        emulation_api::{EmulationApi, FlowView},
+        error::{ProgramResult, RomeEvmError},
+        Emulation, Resource, RomeEVMClient, util::{heap_usage, next_block_clock},
+        tx::cu_pad::CuPad,
+    },
+    async_trait::async_trait,
+    mollusk::Mollusk,
+    rome_solana::{
+        batch::{AdvanceTx, IxExecStepBatch, OwnedAtomicIxBatch, TxVersion},
+        solana_rpc_client::SolanaRpcClient,
+    },
+    solana_sdk::{
+        pubkey::Pubkey, signature::Keypair, account::Account, clock::Clock,
+    },
+    solana_client::rpc_response::transaction::Instruction,
+    solana_svm_log_collector::LogCollector,
+    std::{
+        sync::Arc, collections::HashMap,
+    },
+    solana_compute_budget::compute_budget_limits::{
+        MAX_COMPUTE_UNIT_LIMIT, MAX_HEAP_FRAME_BYTES,
+    },
+    solana_transaction_context::MAX_INSTRUCTION_TRACE_LENGTH,
+};
+
+pub const PREFIX: &'static str = "atomic";
+pub const EXTRA_CU: u32 = 50_000;  // flat pad retained for the estimate/eth_call path
+// Flat heap pad is deliberate — heap is un-billed under requested-CU billing
+// (fee = sigs + cu_price×cu_limit; agave 4.2 `FeeDetails`); revisit only if a
+// future SIMD folds heap into requested-resource fees.
+pub const EXTRA_HEAP: u32 = 1024 * 10;
+
+/// SENT-tx CU pad: bounded 10%, capped at 50K CU. Under Solana's upcoming
+/// requested-CU billing the requested budget is charged, so the sent path
+/// pads proportionally instead of a flat 50K — but the cap must still
+/// absorb the ~5-7% gap between the inline-Mollusk estimate and real on-chain
+/// CU (a past regression): at 10K, that gap exceeded the cap for measured
+/// CU ≳210K, so heavy OZ deploys under-requested CU and hit
+/// `ProgramFailedToComplete`. 50K bounds the overpay to the earlier
+/// exposure while keeping the proportional saving under ~500K measured.
+pub const SENT_CU_PAD: CuPad = CuPad::Bounded { pct: 10, cap: 50_000 };
+
+/// Refuse to submit a sent tx with no working CU estimate — a `None` estimate
+/// means the tx's own Mollusk emulation failed and the composer would ship a
+/// 1.4M-budget guess for a likely-doomed tx. Mirrors the iterative
+/// `require_estimated` precedent.
+pub fn require_sent_estimate(cu: Option<u32>) -> ProgramResult<()> {
+    if cu.is_none() {
+        return Err(RomeEvmError::Custom(
+            "atomic sent tx: Mollusk estimate failed, refusing to submit".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Gate `require_sent_estimate` to the known-`Atomic` flow only
+/// (review follow-up). `Unknown` flow legitimately carries `cu = None`
+/// when Mollusk emulation fails atomically but the tx can still be routed
+/// iterative (`is_atomic` reads `cu == None` as its routing signal) — erroring
+/// there would kill that fallback for a tx that fails atomically on
+/// heap/CU/trace-length but would succeed per-leg iteratively. Only the
+/// `Atomic` flow is the case that shipped a bare 1.4M-budget guess earlier.
+/// Extracted as a pure fn so the gating condition is unit-testable without a
+/// live emulation.
+fn require_sent_estimate_if_atomic(flow: FlowView, cu: Option<u32>) -> ProgramResult<()> {
+    if flow == FlowView::Atomic {
+        require_sent_estimate(cu)?;
+    }
+    Ok(())
+}
+
+/// Fixed parse/dispatch overhead for a holder-routed leg, on top of the
+/// keccak variable term in [`holder_cu_surcharge`].
+pub const HOLDER_PARSE_CU: u32 = 5_000;
+
+/// Additional CU surcharge for holder-routed legs (`DoTxHolder` /
+/// `DoTxHolderIterative`). Unlike the inline `DoTx`/`DoTxIterative` shape that
+/// Mollusk measures, a holder-routed leg runs an ON-CHAIN `keccak256` over the
+/// FULL RLP inside `Holder::rlp` before dispatch — Solana's keccak256 syscall
+/// bills a base cost (~85 CU) plus a per-byte term (~1 CU per 2 input bytes),
+/// so the variable term scales with `rlp_len`. The bounded SENT pad
+/// ([`SENT_CU_PAD`], ≤10K) does not account for this — it was sized against
+/// the old flat 50K pad, which happened to absorb it. Without this surcharge
+/// a large tx (e.g. a ~40KB deploy) can under-request CU and hit
+/// `ComputeBudgetExceeded` on-chain on the holder-routed leg (review
+/// follow-up).
+pub fn holder_cu_surcharge(rlp_len: usize) -> u32 {
+    (rlp_len as u32).div_ceil(2).saturating_add(HOLDER_PARSE_CU)
+}
+
+/// `base_cu` (already bounded-padded by [`SENT_CU_PAD`]) plus the holder
+/// surcharge for `rlp_len`, clamped to `MAX_COMPUTE_UNIT_LIMIT`. `None` in,
+/// `None` out — a missing estimate stays missing rather than silently
+/// becoming a guess. Single chokepoint so both holder compose sites
+/// (`atomic_holder.rs`, `iterative_holder.rs`) apply the identical formula.
+pub fn holder_cu(base_cu: Option<u32>, rlp_len: usize) -> Option<u32> {
+    base_cu.map(|cu| {
+        cu.saturating_add(holder_cu_surcharge(rlp_len))
+            .min(MAX_COMPUTE_UNIT_LIMIT)
+    })
+}
+
+/// True when a holder-routed ATOMIC leg's real budget (base + on-chain
+/// keccak surcharge) would exceed MAX — the point where `holder_cu`'s clamp
+/// would mask an under-request, so the tx must degrade to iterative instead.
+pub fn holder_atomic_exceeds_cu(base_cu: Option<u32>, rlp_len: usize) -> bool {
+    base_cu.is_some_and(|cu| {
+        cu.saturating_add(holder_cu_surcharge(rlp_len)) > MAX_COMPUTE_UNIT_LIMIT
+    })
+}
+
+enum Steps {
+    Execute,
+    End,
+}
+/// A simple atomic transaction
+pub struct AtomicTx {
+    pub program_id: Pubkey,
+    pub cli: Arc<dyn SolanaRpcClient>,
+    pub rlp: Vec<u8>,
+    pub ix: Option<OwnedAtomicIxBatch>,
+    pub emulation: Option<Emulation>,
+    step: Steps,
+    pub resource: Arc<Resource>,
+    pub cu: Option<u32>,
+    pub heap: Option<u32>,
+    store: HashMap<Pubkey, Account>,
+    upgradeable_elf: HashMap<Pubkey, Account>,
+    pub ed25519_ix: Option<Instruction>,
+    pub cu_price: Option<u64>,
+    /// Recompose-on-exceed flag. When set, `ix()` sizes the leg at the
+    /// NEXT-block clock so a time-gated branch that fired on-chain (blowing the
+    /// current-block-sized budget) is priced in. Default false — the primary
+    /// compose sizes at the current-block clock (common case lands same-slot).
+    retry_next_block: bool,
+}
+
+impl AtomicTx {
+    pub fn new(
+        program_id: Pubkey,
+        rlp: Vec<u8>,
+        resource: Arc<Resource>,
+        cli: Arc<dyn SolanaRpcClient>,
+        store: HashMap<Pubkey, Account>,
+        upgradeable_elf: HashMap<Pubkey, Account>,
+        ed25519_ix: Option<Instruction>,
+        cu_price: Option<u64>,
+    ) -> Self {
+        Self {
+            program_id,
+            cli,
+            rlp,
+            ix: None,
+            emulation: None,
+            step: Steps::Execute,
+            resource,
+            cu: None,
+            heap: None,
+            store,
+            upgradeable_elf,
+            ed25519_ix,
+            cu_price,
+            retry_next_block: false,
+        }
+    }
+
+    /// Size this leg at the NEXT-block clock on `ix()` — set only for the
+    /// recompose-on-exceed retry.
+    pub fn set_retry_next_block(&mut self, v: bool) {
+        self.retry_next_block = v;
+    }
+    pub fn tx_data(&self) -> Vec<u8> {
+        // Stamped 0 here — emulation/measurement runs against an unpriced
+        // tx; `ix()` re-stamps the real pri_fee once (cu, cu_price) are
+        // final.
+        let mut data = vec![crate::instruction::Instruction::DoTx as u8];
+        data.append(&mut self.resource.fee_block(0));
+        data.extend_from_slice(self.rlp.as_ref());
+        data
+    }
+    pub fn estimate_cu_heap(
+        emu: &Emulation,
+        ix: &Instruction,
+        pad: CuPad,
+        extra_heap: u32,
+        clock: Option<Clock>,
+    ) -> ProgramResult<(Option<u32>, Option<u32>)> {
+        let store = emu.original_accounts();
+        let upgradeable_elf = emu.upgradeable_elf_accounts();
+        let mollusk = Mollusk::new(store, &upgradeable_elf)?;
+        let logger = LogCollector::new_ref();
+
+        let res = mollusk.execute_with_sysvar_at(ix, Some(logger.clone()), clock)?;
+
+        let (cu, heap) = if Mollusk::is_success(&res) {
+            let cu = pad.apply(res.compute_units_consumed as u32);
+            let heap = heap_usage(logger)? + extra_heap;
+            (Some(cu), Some(heap))
+        } else {
+            tracing::warn!("Mollusk error on atomic_tx: {:?}", res.program_result);
+            (None, None)
+        };
+
+        Ok((cu, heap))
+    }
+
+    pub fn ix(&mut self) -> ProgramResult<()> {
+        let data = self.tx_data();
+        let mut emu = RomeEVMClient::emulate(
+            &self.program_id,
+            &data,
+            &self.resource.payer_key(),
+            self.cli.clone(),
+            self.ed25519_ix.clone()
+        )?;
+        emu.extend_original(self.store.clone());
+        emu.extend_upgradeable_elf(self.upgradeable_elf.clone());
+
+        if emu.flow() != FlowView::Iterative {
+            let mut ix = TxBuilder::build_ix(&self.program_id, &emu, data);
+            // Primary sizing uses the current-block clock (`None`): the common
+            // case lands in the SAME slot as the emulation (emulate ~10ms <<
+            // ~400ms slot), so `timeElapsed == 0` and the oracle branch is
+            // correctly NOT priced — no ~13% over-budget on every tx. Only the
+            // recompose-on-exceed retry (`retry_next_block`) sizes at the
+            // next-block clock, because the exceed proved the branch WILL fire
+            // one block later. Falls back to Clock::get() if the sysvar is absent.
+            let clock = if self.retry_next_block {
+                next_block_clock(&emu.original_accounts())
+            } else {
+                None
+            };
+            (self.cu, self.heap) = Self::estimate_cu_heap(&emu, &ix, SENT_CU_PAD, EXTRA_HEAP, clock)?;
+            // Sent tx must always carry an explicit, measured CU limit on the
+            // known-Atomic flow — refuse to submit a 1.4M-budget guess when
+            // the emulation failed. `Unknown` flow keeps cu=None as
+            // the routing signal for the atomic->iterative fallback.
+            require_sent_estimate_if_atomic(emu.flow(), self.cu)?;
+
+            // Re-stamp the real priority now that (cu, cu_price) are final —
+            // single-sourced with the v1 config the batch composes below.
+            // DoTx's fee block sits immediately before the trailing
+            // rlp — offset computed from the tail, NOT relative to a bare
+            // fee_block() buffer (`ix.data` also carries the leading
+            // discriminant tag + the rest of the fee block ahead of it).
+            let pri_fee = crate::resources::pri_fee_for(self.cu, self.cu_price)?;
+            let offset = crate::resources::pri_fee_offset_before_rlp(ix.data.len(), self.rlp.len());
+            crate::resources::restamp_pri_fee_at(&mut ix.data, offset, pri_fee);
+
+            self.ix = Some(OwnedAtomicIxBatch::new_composible_owned(
+                ix,
+                self.ed25519_ix.clone(),
+                self.cu,
+                self.heap,
+                self.cu_price,
+            ));
+        }
+        self.emulation = Some(emu);
+
+        Ok(())
+    }
+    pub fn is_atomic_(&self) -> ProgramResult<bool> {
+        let emu = self.emulation.as_ref().expect("emulation expected");
+        // Top-level instruction count of the batch we actually composed (ed25519
+        // prefix, if any, + DoTx — no ComputeBudget ixs now that the v1
+        // config carries cu/heap/price directly). Read from the composed
+        // batch, never assumed.
+        let top_level_ixs = self.ix.as_ref().map_or(0, |batch| batch.len());
+        Self::is_atomic(emu, self.cu, self.heap, top_level_ixs)
+    }
+    pub fn is_atomic(
+        emu: &Emulation,
+        cu: Option<u32>,
+        heap: Option<u32>,
+        top_level_ixs: usize,
+    ) -> ProgramResult<bool> {
+        // Instruction-trace lens, alongside the CU and heap checks below. Solana caps a
+        // transaction's total instruction trace — top-level instructions plus every CPI — at
+        // MAX_INSTRUCTION_TRACE_LENGTH. `emu.syscalls()` is the CPI count the emulation already
+        // produced; `top_level_ixs` is the composed batch's ix count (ed25519 prefix, if any,
+        // + DoTx). A transaction over the limit cannot execute atomically, so it must be split
+        // iterative.
+        if top_level_ixs.saturating_add(emu.syscalls() as usize) > MAX_INSTRUCTION_TRACE_LENGTH {
+            return Ok(false);
+        }
+        let res = match emu.flow() {
+            FlowView::Atomic => {
+                if let Some(cu_) = cu {
+                    if cu_ > MAX_COMPUTE_UNIT_LIMIT {
+                        return Err(RomeEvmError::TooManyComputeUnitsInAtomicTx(cu_))
+                    }
+                }
+                if let Some(heap_) = heap {
+                    if heap_ > MAX_HEAP_FRAME_BYTES {
+                        return Err(RomeEvmError::HeapExhausted(heap_))
+                    }
+                }
+                true
+            },
+            FlowView::Iterative => false,
+            FlowView::Unknown => {
+                let fit_heap = if let Some(heap_) = heap {
+                    heap_ <= MAX_HEAP_FRAME_BYTES
+                } else {
+                    false
+                };
+                let fit_cu = if let Some(cu_) = cu {
+                    cu_ <= MAX_COMPUTE_UNIT_LIMIT
+                } else {
+                    false
+                };
+                fit_heap && fit_cu
+            },
+        };
+
+        Ok(res)
+    }
+}
+
+#[async_trait]
+impl AdvanceTx<'_> for AtomicTx {
+    type Error = RomeEvmError;
+
+    fn advance(&mut self) -> ProgramResult<IxExecStepBatch<'static>> {
+        match &mut self.step {
+            Steps::Execute => {
+                let ix = self.ix.take().expect("instruction expected");
+
+                self.step = Steps::End;
+                Ok(IxExecStepBatch::Single(ix, TxVersion::V1))
+            }
+            _ => Ok(IxExecStepBatch::End),
+        }
+    }
+    fn payer(&self) -> Arc<Keypair> {
+        self.resource.payer()
+    }
+    fn prefix(&self) -> String {
+        PREFIX.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod sent_vs_estimate_pad_tests {
+    use super::*;
+
+    // SENT path pads proportionally (10%, capped at 50K) — must scale with the
+    // measured value, unlike the flat estimate pad below.
+    #[test]
+    fn sent_pad_is_bounded() {
+        assert_eq!(SENT_CU_PAD.apply(83_241), 91_566);
+        assert_eq!(SENT_CU_PAD.apply(1_000), 1_100);
+    }
+
+    // Estimate/eth_call path keeps the FLAT, measured-independent pad so
+    // `estimate >= charge` always holds — this value must stay untightened
+    // (proportional padding is only for the SENT path).
+    #[test]
+    fn estimate_pad_is_flat_unchanged() {
+        let estimate_pad = CuPad::Flat(EXTRA_CU + super::super::atomic_call::EXTRA_CU_CALL);
+        assert_eq!(estimate_pad.apply(83_241), 83_241 + 150_000);
+        // Measured-independent: a much smaller measured value adds the exact
+        // same flat pad, not a scaled-down one.
+        assert_eq!(estimate_pad.apply(5_000), 5_000 + 150_000);
+    }
+}
+
+#[cfg(test)]
+mod require_sent_estimate_tests {
+    use super::*;
+
+    #[test]
+    fn require_sent_estimate_rejects_none() {
+        assert!(require_sent_estimate(None).is_err());
+    }
+
+    #[test]
+    fn require_sent_estimate_accepts_some() {
+        assert!(require_sent_estimate(Some(91_566)).is_ok());
+    }
+}
+
+// FIX 2 (review follow-up): require_sent_estimate must gate on FlowView::Atomic
+// only. Pre-fix, `ix()` called `require_sent_estimate(self.cu)` for ANY
+// non-Iterative flow (including Unknown) — killing the Mollusk-fail ->
+// iterative fallback for a tx that fails atomically (heap/CU/trace-length)
+// but would succeed per-leg iteratively.
+#[cfg(test)]
+mod require_sent_estimate_flow_gate_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_flow_with_none_estimate_errors() {
+        assert!(
+            require_sent_estimate_if_atomic(FlowView::Atomic, None).is_err(),
+            "Atomic flow with a failed Mollusk estimate must still refuse to submit"
+        );
+    }
+
+    #[test]
+    fn atomic_flow_with_some_estimate_is_ok() {
+        assert!(require_sent_estimate_if_atomic(FlowView::Atomic, Some(91_566)).is_ok());
+    }
+
+    // THE fix: Unknown flow with cu=None must NOT error out of ix() — cu=None
+    // is the routing signal `is_atomic` reads to fall back to iterative.
+    #[test]
+    fn unknown_flow_with_none_estimate_does_not_error() {
+        assert!(
+            require_sent_estimate_if_atomic(FlowView::Unknown, None).is_ok(),
+            "Unknown flow must preserve the atomic->iterative fallback, not error out"
+        );
+    }
+
+    #[test]
+    fn unknown_flow_with_some_estimate_is_ok() {
+        assert!(require_sent_estimate_if_atomic(FlowView::Unknown, Some(91_566)).is_ok());
+    }
+}
+
+// FIX 1 (review follow-up): holder-routed legs (`DoTxHolder`/`DoTxHolderIterative`)
+// pay an on-chain keccak256(full_rlp) that the inline-shape Mollusk measurement
+// never sees. `holder_cu`/`holder_cu_surcharge` add a deterministic surcharge
+// on top of the bounded SENT_CU_PAD so a large (e.g. ~40KB) holder-routed tx
+// doesn't under-request CU.
+#[cfg(test)]
+mod holder_cu_surcharge_tests {
+    use super::*;
+
+    #[test]
+    fn surcharge_is_just_the_parse_constant_at_zero_len() {
+        assert_eq!(holder_cu_surcharge(0), HOLDER_PARSE_CU);
+    }
+
+    // THE fix's core claim: a ~40KB holder-routed leg's surcharge must be at
+    // least rlp_len/2 (the unmeasured on-chain keccak cost) on top of the
+    // measured CU.
+    #[test]
+    fn surcharge_scales_with_rlp_len_for_a_40kb_deploy() {
+        let rlp_len = 40_000usize;
+        let surcharge = holder_cu_surcharge(rlp_len);
+        assert!(
+            surcharge as u64 >= (rlp_len / 2) as u64,
+            "holder surcharge {surcharge} must be >= rlp_len/2 ({})",
+            rlp_len / 2
+        );
+        assert_eq!(surcharge, 20_000 + HOLDER_PARSE_CU);
+    }
+
+    #[test]
+    fn surcharge_rounds_up_odd_rlp_len() {
+        // 41 bytes -> ceil(41/2) = 21, not 20.
+        assert_eq!(holder_cu_surcharge(41), 21 + HOLDER_PARSE_CU);
+    }
+
+    // The exact claim requested by the review: a holder-routed leg's total cu
+    // must be >= measured + rlp_len/2.
+    #[test]
+    fn holder_cu_is_at_least_measured_plus_half_rlp_len() {
+        let measured = 83_241u32; // e.g. SENT_CU_PAD.apply(...) output
+        let rlp_len = 40_000usize;
+        let total = holder_cu(Some(measured), rlp_len).expect("Some in -> Some out");
+        assert!(
+            total as u64 >= measured as u64 + (rlp_len / 2) as u64,
+            "holder_cu total {total} must be >= measured {measured} + rlp_len/2 {}",
+            rlp_len / 2
+        );
+    }
+
+    #[test]
+    fn holder_cu_clamps_to_max_compute_unit_limit() {
+        let near_max = MAX_COMPUTE_UNIT_LIMIT - 100;
+        let total = holder_cu(Some(near_max), 40_000).expect("Some in -> Some out");
+        assert_eq!(total, MAX_COMPUTE_UNIT_LIMIT);
+    }
+
+    #[test]
+    fn holder_cu_none_stays_none() {
+        assert_eq!(holder_cu(None, 40_000), None);
+    }
+
+    // Same input as `holder_cu_clamps_to_max_compute_unit_limit` above: base +
+    // surcharge = 1,424,900 > MAX, so the tx must degrade to iterative rather
+    // than have `holder_cu` silently clamp the request to MAX (a 24,900-CU
+    // under-request on-chain).
+    #[test]
+    fn holder_atomic_exceeds_cu_true_when_base_plus_surcharge_over_max() {
+        let near_max = MAX_COMPUTE_UNIT_LIMIT - 100;
+        assert!(holder_atomic_exceeds_cu(Some(near_max), 40_000));
+    }
+
+    #[test]
+    fn holder_atomic_exceeds_cu_false_just_under_boundary() {
+        // 40_000-byte rlp -> surcharge 25_000; base+surcharge == MAX-1 <= MAX.
+        let base = MAX_COMPUTE_UNIT_LIMIT - 25_001;
+        assert!(!holder_atomic_exceeds_cu(Some(base), 40_000));
+    }
+
+    #[test]
+    fn holder_atomic_exceeds_cu_false_at_exact_boundary() {
+        // base + surcharge == MAX exactly: fits (not > MAX), stays atomic; guards the >/>= boundary.
+        let base = MAX_COMPUTE_UNIT_LIMIT - 25_000;
+        assert!(!holder_atomic_exceeds_cu(Some(base), 40_000));
+    }
+
+    #[test]
+    fn holder_atomic_exceeds_cu_false_for_common_case() {
+        assert!(!holder_atomic_exceeds_cu(Some(90_000), 40_000));
+    }
+
+    #[test]
+    fn holder_atomic_exceeds_cu_false_when_no_estimate() {
+        // Missing estimate is handled by `require_sent_estimate_if_atomic`,
+        // not here.
+        assert!(!holder_atomic_exceeds_cu(None, 40_000));
+    }
+}
+
+#[cfg(all(test, feature = "emulator-inproc"))]
+mod trace_lens_tests {
+    use super::*;
+    use std::collections::{BTreeMap, HashMap as StdHashMap};
+
+    // An emulation reporting `syscalls` CPIs on the given flow; CU/heap set well within limits.
+    fn emu(flow: emulator::Flow, syscalls: u64) -> Emulation {
+        emulator::api::Emulation {
+            accounts: BTreeMap::new(),
+            original: StdHashMap::new(),
+            upgradeable_elf: StdHashMap::new(),
+            storage: BTreeMap::new(),
+            vm: None,
+            alloc: 0,
+            dealloc: 0,
+            alloc_payed: 0,
+            dealloc_payed: 0,
+            gas: 0,
+            syscalls,
+            flow,
+        }
+    }
+    const OK: Option<u32> = Some(100_000); // fits CU and heap
+
+    // THE fix: total instruction trace = top-level + CPIs. 4 + 61 = 65 > 64 → cannot be atomic,
+    // must route iterative. On main (CU/heap only) this wrongly returns true.
+    #[test]
+    fn over_the_trace_limit_routes_iterative() {
+        let e = emu(emulator::Flow::Unknown, 61);
+        assert!(!AtomicTx::is_atomic(&e, OK, OK, 4).unwrap());
+    }
+
+    // Under the limit (4 + 59 = 63) → the existing CU/heap decision stands, stays atomic.
+    #[test]
+    fn under_the_trace_limit_stays_atomic() {
+        let e = emu(emulator::Flow::Unknown, 59);
+        assert!(AtomicTx::is_atomic(&e, OK, OK, 4).unwrap());
+    }
+
+    // Exactly 64 is legal on-chain — must not be needlessly demoted to iterative.
+    #[test]
+    fn exactly_at_the_limit_stays_atomic() {
+        let e = emu(emulator::Flow::Unknown, 60);
+        assert!(AtomicTx::is_atomic(&e, OK, OK, 4).unwrap());
+    }
+}

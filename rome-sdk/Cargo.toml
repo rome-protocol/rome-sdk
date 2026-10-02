@@ -1,0 +1,53 @@
+[package]
+name = "rome-sdk"
+description = "The `Sdk` building block to interact with and develop the Rome Software Stack."
+version = "0.1.0"
+edition = "2021"
+license-file = "../LICENSE"
+publish = false
+
+[features]
+# Backend-selection features (in-process vs. emulator-rpc), mirroring
+# rome-evm-client's split. rome-sdk has no direct non-dev `emulator` crate
+# dependency of its own — `rome.rs` reaches `emulator`/`rome_evm` types via
+# rome-evm-client's feature-gated re-export — so this crate's job is purely
+# to forward the backend selection down to rome-evm-client.
+default = ["emulator-inproc"]
+emulator-inproc = ["rome-evm-client/emulator-inproc"]
+emulator-rpc = ["rome-evm-client/emulator-rpc"]
+
+# Each network feature also pulls in `emulator-inproc` since no consumer
+# site (`Rome::transaction_count`, `compose_cross_rollup_tx`/
+# `compose_cross_chain_tx`'s `RomeEVMClient::emulate` calls) has migrated
+# onto an RPC-backend equivalent yet.
+testnet = ["emulator-inproc", "rome-evm-client/testnet"]
+mainnet = ["emulator-inproc", "rome-evm-client/mainnet"]
+ci = ["emulator-inproc", "rome-evm-client/ci"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+anyhow = { workspace = true }
+
+solana-client = { workspace = true }
+solana-sdk = { workspace = true }
+solana-compute-budget-interface = { workspace = true }
+solana-compute-budget = { workspace = true }
+solana-system-interface = { workspace = true }
+
+rome-solana = { workspace = true }
+rome-utils = { workspace = true }
+rome-evm-client = {workspace = true, default-features = false}
+rome-meteora = {workspace = true}
+rome-jito-bundler = { workspace = true }
+ethers = { workspace = true }
+
+[dev-dependencies]
+ethers = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+emulator = { workspace = true }

@@ -1,0 +1,42 @@
+[package]
+name = "rome-meta-hook"
+version = "0.1.0"
+edition = "2021"
+description = "Rome Meta-Hook Router SDK client — hook management, account resolution, transfer building"
+license-file = "../LICENSE"
+publish = false
+
+[features]
+testnet = ["rome-evm-client/testnet"]
+mainnet = ["rome-evm-client/mainnet"]
+ci = ["rome-evm-client/ci"]
+default = ["ci"]
+
+[dependencies]
+# Error handling
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+
+# Solana
+solana-sdk = { workspace = true }
+solana-client = { workspace = true }
+solana-compute-budget = { workspace = true }
+solana-sdk-ids = { workspace = true }
+
+# Rome SDK internals
+rome-evm-client = { workspace = true }
+rome-solana = { workspace = true }
+
+# Async
+tokio = { workspace = true }
+async-trait = { workspace = true }
+
+# Serialization
+borsh = "1.5.3"
+serde = { workspace = true }
+
+# Types
+ethers = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1.39.2", features = ["full", "test-util"] }

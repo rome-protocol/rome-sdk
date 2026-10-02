@@ -1,0 +1,16 @@
+{
+  "rpc_url": "https://api.devnet.solana.com",
+  "commitment": "confirmed",
+  "rollups": {
+    "200003": "REPLACE_WITH_ROME_EVM_PROGRAM_ID",
+    "200004": "REPLACE_WITH_ROME_EVM_PROGRAM_ID",
+    "200010": "REPLACE_WITH_ROME_EVM_PROGRAM_ID"
+  },
+  "payers": [
+    {
+      "payer_keypair": "/path/to/solana-payer-keypair.json",
+      "number_holders": 16
+    }
+  ],
+  "hermes_api_url": "https://hermes.pyth.network"
+}

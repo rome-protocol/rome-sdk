@@ -1,0 +1,108 @@
+[package]
+name = "rome-evm-client"
+version = "0.1.0"
+edition = "2021"
+license-file = "../LICENSE"
+publish = false
+
+[features]
+# `ci`/`testnet`/`mainnet` are network selection, not backend selection. They
+# still pull `emulator-inproc` because tx-write sites (`RomeEVMClient::emulate`,
+# `RomeOverlayEmulator::emulate_next`, various static helpers) call
+# `emulator::*` directly and won't compile without the inproc dep tree.
+# `emulator-rpc` layers additively — enable it alongside a network feature
+# and set EMULATOR_RPC_URL at runtime to route read-path calls
+# (`get_balance`/`call`/`transaction_count`/`get_code`/`eth_get_storage_at`)
+# through the standalone emulator RPC service. Backend selection happens in
+# `client.rs::build_backend` at Client::new time; both backends compile in.
+testnet = ["rome-evm/testnet", "emulator-inproc"]
+mainnet = ["rome-evm/mainnet", "emulator-inproc"]
+ci = ["rome-evm/ci", "emulator-inproc"]
+default = ["ci"]
+
+emulator-inproc = ["dep:emulator", "dep:rome-evm"]
+emulator-rpc = ["dep:jsonrpsee-http-client"]
+
+[dependencies]
+anyhow = { workspace = true }
+tracing = {workspace = true}
+rlp = {workspace = true}
+rand = { workspace = true }
+hex = { workspace = true }
+rayon = { workspace = true }
+
+bincode = {workspace = true}
+base64 = {workspace = true}
+bs58 = {workspace = true}
+
+thiserror = {workspace = true}
+
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = {workspace = true}
+
+tokio = { workspace = true}
+futures = { workspace = true}
+futures-util = { workspace = true}
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+jsonrpsee-core = { workspace = true}
+
+solana-client = {workspace = true}
+solana-sdk = {workspace = true}
+solana-transaction-status = {workspace = true}
+solana-commitment-config = { workspace = true }
+solana-address-lookup-table-interface = { workspace = true }
+solana-packet = { workspace = true }
+solana-message = { workspace = true }
+solana-program-test.workspace = true
+solana-loader-v3-interface = { workspace = true }
+solana-sdk-ids = { workspace = true }
+spl-token-2022-interface = { workspace = true }
+spl-token-metadata-interface = { workspace = true }
+spl-token-interface = { workspace = true }
+solana-bincode = { workspace = true }
+solana-compute-budget = { workspace = true }
+# Explicit SetComputeUnitLimit prefix on transmit legs — production
+# code, not just tests, needs the ComputeBudgetInstruction builder now.
+solana-compute-budget-interface = { workspace = true }
+solana-transaction-context = { workspace = true }
+solana-svm-log-collector = { workspace = true }
+solana-ed25519-program = { workspace = true }
+ed25519-dalek = { workspace = true }
+mollusk-svm = { workspace = true }
+mollusk = { workspace = true }
+
+rome-evm = { workspace = true, default-features = false, optional = true }
+rome-utils = { workspace = true }
+rome-solana = { workspace = true }
+rome-obs = { workspace = true }
+rome-meteora = { workspace = true }
+rome-jito-bundler = { workspace = true }
+emulator = { workspace = true, optional = true }
+jsonrpsee-http-client = { version = "0.24", optional = true }
+ethers = { workspace = true, features = ["optimism"] }
+
+pyth-hermes-client = { workspace = true }
+url = { workspace = true }
+mpl-token-metadata = { workspace = true }
+
+diesel = {workspace = true}
+diesel-derive-enum = {workspace = true}
+r2d2 = {workspace = true}
+crossbeam-channel.workspace = true
+tarpc.workspace = true
+
+elf = {workspace = true }
+goblin = { workspace = true }
+scroll = { workspace = true }
+bigdecimal = { workspace = true }
+
+[dev-dependencies]
+# Parse the price_manager config the way the proxy does in production (YAML).
+serde_yaml = { workspace = true }
+# Construct jsonrpsee ErrorObjects in the emulator-rpc revert-mapping tests.
+jsonrpsee-types = "0.24"
+# Stage-1 v1-tx tripwire test: capture tracing output + build a byte-faithful
+# undecodable-versioned-tx fixture.
+tracing-subscriber = { workspace = true }
+bincode = { workspace = true }
