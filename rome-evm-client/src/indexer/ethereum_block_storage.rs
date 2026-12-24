@@ -152,6 +152,11 @@ pub trait EthereumBlockStorage: Send + Sync {
     /// Retrieves the number of the most recently produced block.
     async fn latest_block(&self) -> ProgramResult<Option<U64>>;
 
+    /// Retrieves the number of the newest produced block whose Solana slot the indexer
+    /// has marked finalized (`sol_slot.status = 'Finalized'`). `None` if there is none yet.
+    /// Used for the `finalized` block tag (the caller never lets it exceed `latest_block`).
+    async fn finalized_block(&self) -> ProgramResult<Option<U64>>;
+
     /// Fetches a block number based on its hash (`H256`).
     async fn get_block_number(&self, hash: &H256) -> ProgramResult<Option<U64>>;
 

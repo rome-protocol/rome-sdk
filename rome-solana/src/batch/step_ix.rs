@@ -9,10 +9,9 @@ use {
 /// (`VersionedMessage::V1`, SIMD-0385 — see `batch/v1.rs`.) Kept as a
 /// 1-variant enum rather than deleted outright — full deletion would rewrite
 /// the shape of every tx-family file (`IxExecStepBatch`'s tagged variants +
-/// `AdvanceTx::advance_with_version`), which touches Valentin's tx-family
-/// surface beyond a mechanical tag removal. Parked as optional follow-up
-/// B4.1. The shrink from 2 variants to 1 is itself the B4 compile lever:
-/// it makes the removed Legacy variant unconstructable, so the compiler surfaces
+/// `AdvanceTx::advance_with_version`), which is more than a mechanical tag
+/// removal. The shrink from 2 variants to 1 is what matters: it makes the removed
+/// Legacy variant unconstructable, so the compiler surfaces
 /// every stale site.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TxVersion {

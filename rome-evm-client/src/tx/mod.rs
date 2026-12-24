@@ -22,6 +22,7 @@ mod cross_rollup_atomic;
 #[cfg(feature = "emulator-inproc")]
 mod dealloc_resource;
 mod gas_price;
+pub(crate) use gas_price::spl_rate_usable;
 #[cfg(feature = "emulator-inproc")]
 mod iterative;
 #[cfg(feature = "emulator-inproc")]
@@ -29,6 +30,8 @@ mod iterative_holder;
 #[cfg(feature = "emulator-inproc")]
 pub mod overlay;
 pub mod pack;
+#[cfg(feature = "emulator-inproc")]
+pub mod pre_ix;
 #[cfg(feature = "emulator-inproc")]
 pub mod transmit_tx;
 #[cfg(feature = "emulator-inproc")]

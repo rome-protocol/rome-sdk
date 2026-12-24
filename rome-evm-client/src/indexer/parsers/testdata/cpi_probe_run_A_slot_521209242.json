@@ -1,0 +1,115 @@
+{
+ "_note": "Rome test chain 200010 (program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf) Solana tx, CPI probe, run A: one CPI (call_n n=1). Raw getTransaction result (encoding base64, maxSupportedTransactionVersion 1, commitment confirmed); a version 1 message. It loads no address lookup table (meta.loadedAddresses is empty), so there is no table to save.",
+ "signature": "3aZCQFiXoxRTfzVJwKbMYguHxsxVH1ccuQeJKDAXcKBALWVfnhdDTW4a9ejoYk8UpG2YJhzohgiQhh5EUkbaq8gd",
+ "result": {
+  "blockTime": 1794425700,
+  "meta": {
+   "computeUnitsConsumed": 59957,
+   "costUnits": 62695,
+   "err": null,
+   "fee": 5000,
+   "innerInstructions": [
+    {
+     "index": 0,
+     "instructions": [
+      {
+       "accounts": [
+        1,
+        6,
+        7,
+        8,
+        2,
+        3,
+        4
+       ],
+       "data": "7myNxsdghZsYP5UU3xUqa2eV6NtvnvNn1cabjqmqYa1FGHaFnqGgEE34WPss5QVRGRRScsjBDZ7SXVdizazc2591a83fieKtsM75EFVb1b62w9eb7n1HbRRpJamCoVF8nbbSCBpbYD3Jw6mkoR",
+       "programIdIndex": 5,
+       "stackHeight": 2
+      },
+      {
+       "accounts": [
+        1,
+        3
+       ],
+       "data": "11119EVdV7CHmjaq98dz5QV9XXdmMyxTaAzdsN754iD5s9WUaKF48TQG1cnsqTLiSjAGCj",
+       "programIdIndex": 6,
+       "stackHeight": 3
+      },
+      {
+       "accounts": [
+        1,
+        4
+       ],
+       "data": "3Bxs4PckVVt51W8w",
+       "programIdIndex": 6,
+       "stackHeight": 3
+      }
+     ]
+    }
+   ],
+   "loadedAddresses": {
+    "readonly": [],
+    "writable": []
+   },
+   "logMessages": [
+    "Program 2fHxghk8anauR5Ry4Ds43nLcdrshRNQoaX8UfbijyTe7 invoke [1]",
+    "Program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf invoke [2]",
+    "Program log: Instruction: Atomic unsigned transaction",
+    "Program data: Q0hBSU5fSUQ= Sg0DAAAAAAA=",
+    "Program log: Commit",
+    "Program data: RVZFTlRfTE9H RPdT1ZNM4qhqlrCxdVC51COQnO0= Ag== OU3NoPGeKK2+RtQJyzN8MlJKdj00yWiYP6FrpDG/NZE= AAAAAAAAAAAAAAAA8gpakE9c4OWgBIx+uyDXGEtQy1U= AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFjcGktcHJvYmUtcnVuLUEtMQAAAAAAAAAAAAAAAAAAAA==",
+    "Program 11111111111111111111111111111111 invoke [3]",
+    "Program 11111111111111111111111111111111 success",
+    "Program data: RVhJVF9SRUFTT04= AA== EAAAAAAAAAA= U3VjY2VlZChTdG9wcGVkKQ== ",
+    "Program data: U0xPVA== mgURHwAAAAA=",
+    "Program data: VElNRVNUQU1Q ZMP0agAAAAA=",
+    "Program data: R0FTX1ZBTFVF AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "Program data: R0FTX1BSSUNF AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "Program 11111111111111111111111111111111 invoke [3]",
+    "Program 11111111111111111111111111111111 success",
+    "Program log: Heap 10872",
+    "Program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf consumed 46150 of 1337066 compute units",
+    "Program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf success",
+    "Program 2fHxghk8anauR5Ry4Ds43nLcdrshRNQoaX8UfbijyTe7 consumed 59901 of 1350000 compute units",
+    "Program 2fHxghk8anauR5Ry4Ds43nLcdrshRNQoaX8UfbijyTe7 success"
+   ],
+   "postBalances": [
+    1799625360,
+    8918040,
+    7555240,
+    1076960,
+    10645240,
+    1141440,
+    1,
+    2001520,
+    2296800,
+    833120
+   ],
+   "postTokenBalances": [],
+   "preBalances": [
+    1799630360,
+    10000000,
+    7555240,
+    0,
+    10640240,
+    1141440,
+    1,
+    2001520,
+    2296800,
+    833120
+   ],
+   "preTokenBalances": [],
+   "rewards": [],
+   "status": {
+    "Ok": null
+   }
+  },
+  "slot": 521209242,
+  "transaction": [
+   "gQEABRwAAADIybjFbYie+fwBA4ZxEBmZYCTh8IqaBbEwHkyIm8WN8QEKPzQMSYkSnFHSlExgFTC+SDRMm0JLiLsatPzqYT1xoiwTLocExvDUHQjd3oa//Fc3vsak9w9Tvaa4MT3qKCE0EsfhMZCW2wFoQUA5GF0rx8UPjKZpmE58xHGx1JSaiSIr1U1/G77HbWWQ9bAezpjkI+lfwdZ2D11lL/r2ogv3b7pORrvl1lliCmtZpgkAIKpklwsPgjU5b8FVplxO/tdRPwY/VPKLtKeKtCXvD9G9cMkRJAWaOBUM5XZdS8rZFrYsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAa7MvN008eOjNy1RumaqM2OL9DiEYfoHIoE822mu8Gqz4vP/uJYOw0s5UPF2KtRvE1Fz+mqsXAzwJy4aEU2z4gGKrvOueXGrT0EAWwtAQLndNyYEwq8DOXXMhaAoQDppBwmRQAAAAABAAABAAJCTkAAAEFBgcIAgMEAQAAAAAAAAAAuY8VAAAAAAABAAAAAAAAAGNwaS1wcm9iZS1ydW4tQS0xAAAAAAAAAAAAAAAAAAAAgPh8siAnlgm/LLSTLb7AnKohF01tF5qca3CFzUEH7cR/4pnqB/rFTHckVj3gF7JQjVj9mmF2jfAc1889jfXoBg==",
+   "base64"
+  ],
+  "transactionIndex": 0,
+  "version": 1
+ }
+}

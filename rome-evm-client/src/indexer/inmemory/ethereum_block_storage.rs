@@ -36,6 +36,10 @@ impl crate::indexer::EthereumBlockStorage for EthereumBlockStorage {
         Ok(None)
     }
 
+    async fn finalized_block(&self) -> ProgramResult<Option<U64>> {
+        Ok(None)
+    }
+
     async fn get_block_number(&self, _hash: &H256) -> ProgramResult<Option<U64>> {
         Ok(None)
     }

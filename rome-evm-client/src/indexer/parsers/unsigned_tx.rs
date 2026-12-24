@@ -57,6 +57,47 @@ pub fn unsigned_tx_hash(sol_sig: &Signature, instr_idx: u8) -> H256 {
     H256::from(keccak::hash(&buf).to_bytes())
 }
 
+/// Domain tag of the hash of a `DoTxUnsigned` that another Solana program issued by
+/// CPI (`index_cpi_rome_calls`).
+pub const CPI_UNSIGNED_TX_HASH_TAG: &[u8] = b"rome-cpi-unsigned-tx-v1";
+
+/// Canonical EVM tx hash for a `DoTxUnsigned` issued by CPI. Byte layout (normative):
+///
+/// keccak256( `CPI_UNSIGNED_TX_HASH_TAG` ‖ raw-64-byte-signature ‖ u16-BE top_idx ‖ u16-BE inner_idx )
+///
+/// `top_idx` is the position of the top-level instruction the CPI runs under, and
+/// `inner_idx` the position of the Rome call in that instruction's inner-instruction list
+/// (`meta.inner_instructions[..].instructions`), both as Solana reports them. It is built
+/// from the transaction signature and two positions only, so independent indexers agree.
+/// It cannot collide with a top-level `unsigned_tx_hash` (a 65-byte preimage): this
+/// preimage is 91 bytes and starts with the tag.
+pub fn cpi_unsigned_tx_hash(sol_sig: &Signature, top_idx: u16, inner_idx: u16) -> H256 {
+    let mut buf = Vec::with_capacity(CPI_UNSIGNED_TX_HASH_TAG.len() + 68);
+    buf.extend_from_slice(CPI_UNSIGNED_TX_HASH_TAG);
+    buf.extend_from_slice(sol_sig.as_ref()); // 64 bytes
+    buf.extend_from_slice(&top_idx.to_be_bytes());
+    buf.extend_from_slice(&inner_idx.to_be_bytes());
+    H256::from(keccak::hash(&buf).to_bytes())
+}
+
+/// Domain tag (16 ASCII bytes) of the sender-bound EVM tx id of a Solana-wallet external-V1 tx.
+pub const SOLANA_V1_TX_ID_TAG: &[u8; 16] = b"RomeSolanaV1TxId";
+
+/// Sender-bound EVM tx id of a Solana-wallet external-V1 tx (`solana_v1_sender_bound_id_slot`).
+/// `signing_hash` is `keccak256(0x02 || unsigned EIP-1559 rlp body)`, what the wallet signs and
+/// the program checks; `pubkey` is the Ed25519 key the verifier instruction authorised. Byte
+/// layout (normative, shared by the indexer, the proxy and the TS clients):
+///
+/// keccak256( `SOLANA_V1_TX_ID_TAG` || 32-byte signing_hash || 32-byte ed25519 pubkey )
+///
+/// The signing hash does not include the wallet; this id does.
+pub fn solana_v1_tx_id(signing_hash: &H256, pubkey: &Pubkey) -> H256 {
+    H256::from(
+        keccak::hashv(&[SOLANA_V1_TX_ID_TAG.as_slice(), signing_hash.as_bytes(), pubkey.as_ref()])
+            .to_bytes(),
+    )
+}
+
 /// Synthetic EVM sender for a Solana key: keccak256(pubkey)[12..32]. Mirrors the
 /// rome-evm program's `derive_sender` byte-for-byte (reimplemented here, NOT
 /// imported — importing would require the read-only rome-evm repo).
@@ -181,6 +222,31 @@ mod tests {
         assert_eq!(format!("{:x}", unsigned_tx_hash(&sig, 3)),
             "e41b07921c9724f14a74e5dd96b98d526c057d2d2d988e3ca19770d1a072a270");
         assert_ne!(unsigned_tx_hash(&sig, 2), unsigned_tx_hash(&sig, 3)); // index tiebreaker
+    }
+
+    // CONTRACT GATE: the shared sender-bound id vector. The same signing hash and pubkey are
+    // asserted by the proxy and the TypeScript SDK; the expected value was computed with an
+    // independent tool (`cast keccak` and pycryptodome on the 80-byte concatenation).
+    #[test]
+    fn solana_v1_tx_id_shared_vector() {
+        let signing_hash = H256::from([0x11; 32]);
+        let pubkey = Pubkey::new_from_array([0x22; 32]);
+        let id = solana_v1_tx_id(&signing_hash, &pubkey);
+        assert_eq!(
+            format!("{id:x}"),
+            "058941a9f39cf113eb00c09c504e88080690a27d80243508e5c9227a257db3a7"
+        );
+        assert_eq!(SOLANA_V1_TX_ID_TAG.len(), 16);
+        // Independent of the helper: the same 80 bytes through plain keccak256.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"RomeSolanaV1TxId");
+        buf.extend_from_slice(&[0x11; 32]);
+        buf.extend_from_slice(&[0x22; 32]);
+        assert_eq!(buf.len(), 80);
+        assert_eq!(id, H256::from(ethers::utils::keccak256(&buf)));
+        // Differs from the signing hash, and per pubkey.
+        assert_ne!(id, signing_hash);
+        assert_ne!(id, solana_v1_tx_id(&signing_hash, &Pubkey::new_from_array([0x23; 32])));
     }
 
     #[test]

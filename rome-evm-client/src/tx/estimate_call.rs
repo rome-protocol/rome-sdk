@@ -1,5 +1,5 @@
 use {
-    crate::{emulation_api::EmulationApi, Emulation},
+    crate::{emulation_api::EmulationApi, price_manager::writable_keys, Emulation},
     crate::{
         error::ProgramResult,
         rome_evm::{origin::priority_lamports, SIG_VERIFY_COST},
@@ -18,7 +18,7 @@ use {
 impl TxBuilder {
     pub async fn estimate_gas(&self, call: &TransactionRequest) -> ProgramResult<u64> {
         let started = Instant::now();
-        let cu_price = self.priority_mgr.as_ref().map(|a| a.cu_price());
+        let cluster_price = self.priority_mgr.as_ref().map(|a| a.cu_price());
         tracing::info!("Estimation gas");
 
         let mut atomic_call = AtomicCall::new(
@@ -27,8 +27,9 @@ impl TxBuilder {
             self.rpc_client.clone(),
             self.store.clone(),
             self.upgradeable_elf.clone(),
-            cu_price,
-        );
+            cluster_price,
+        )
+        .with_measure_unlimited_log(self.measure_unlimited_log);
         let atomic_started = Instant::now();
         let atomic_ix = atomic_call.ix();
         match &atomic_ix {
@@ -45,6 +46,21 @@ impl TxBuilder {
             ),
         }
         atomic_ix?;
+
+        // Per-account pricing only: price from the accounts the emulation wrote, with the
+        // same lookup the send uses, so the estimate reserves the price the send will bid
+        // (µlamports per CU). Off, the cluster price stands.
+        let cu_price = if self.per_account() {
+            let keys = writable_keys(
+                atomic_call.emulation.as_ref().expect("emulation expected"),
+                &atomic_call.payer,
+                &self.program_id,
+                &self.rome_wallets,
+            );
+            self.price_for(&keys, cluster_price).await
+        } else {
+            cluster_price
+        };
 
         let atomic = atomic_call.is_atomic()?;
         let gas = if atomic {
@@ -76,7 +92,9 @@ impl TxBuilder {
                 self.store.clone(),
                 self.upgradeable_elf.clone(),
                 cu_price,
-            )?;
+            )?
+            .with_consolidate_high_heap(self.consolidate_high_heap)
+            .with_measure_unlimited_log(self.measure_unlimited_log);
             let plan_started = Instant::now();
             let plan = it_tx.ixs();
             match &plan {
@@ -167,16 +185,13 @@ impl TxBuilder {
         emu: &Emulation,
         rlp_len: usize,
     ) -> ProgramResult<u64> {
-        let mut gas = emu.gas();
-
         let pk = Keypair::new();
-        if use_holder(ix, &pk)? {
+        let holder = use_holder(ix, &pk)?;
+        if holder {
             tracing::info!("Estimating: holder is needed");
-            let cnt = rlp_len as u64 / TRANSMIT_CHUNK_SIZE + 1 + 1; //  rlp_signed > rlp
-            gas += SIG_VERIFY_COST * cnt;
         }
 
-        Ok(gas)
+        Ok(emu.gas().saturating_add(holder_sig_fee(holder, rlp_len)))
     }
     fn pri_lamports(cu_: Option<u32>, cu_price: Option<u64>) -> ProgramResult<u64> {
         if let Some(price) = cu_price {
@@ -188,6 +203,15 @@ impl TxBuilder {
 
         Ok(0)
     }
+}
+
+/// Signature fees of the holder's transmit transactions, lamports; 0 without a holder.
+pub(crate) fn holder_sig_fee(holder: bool, rlp_len: usize) -> u64 {
+    if !holder {
+        return 0;
+    }
+    let cnt = rlp_len as u64 / TRANSMIT_CHUNK_SIZE + 1 + 1; //  rlp_signed > rlp
+    SIG_VERIFY_COST * cnt
 }
 
 pub fn call_to_eip1559_typed(call: TransactionRequest) -> TypedTransaction {
@@ -208,9 +232,9 @@ mod estimate_parity_tests {
     };
 
     // estimate_gas prices against the FLAT estimate pad
-    // (`EXTRA_CU + atomic_call::EXTRA_CU_CALL`, measured-independent); the
+    // (`EXTRA_CU + atomic_call::EXTRA_CU_CALL` = flat 100K, measured-independent); the
     // SENT tx that actually lands stamps its pri_fee off the bounded
-    // `SENT_CU_PAD` (≤10%, capped at 10K). The flat pad must always dominate
+    // `SENT_CU_PAD` (≤10%, capped at 50K). The flat pad must always dominate
     // the bounded one so `eth_estimateGas` never under-quotes what the sent
     // tx charges, at any realistic measured-cu / price pair.
     #[test]

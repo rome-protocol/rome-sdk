@@ -10,5 +10,5 @@ pub use {
     batch_trace::{parse_batch_trace, BatchTrace, CpiTrace, SubCallTrace},
     block_parser::{BlockParser, SolanaBlockParser},
     default_tx_parser::DefaultTxParser,
-    tx_parser::{FinalizedTx, SolLeg, TxParser},
+    tx_parser::{sort_legs_in_execution_order, FinalizedTx, SolLeg, TxParser},
 };

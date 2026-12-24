@@ -59,6 +59,9 @@ emulator = { workspace = true, optional = true }
 rome-evm = { workspace = true, default-features = false, optional = true }
 rome-obs = { workspace = true }
 
+# failover metrics (default registry; the proxy's /metrics serves prometheus::gather())
+prometheus = "0.13"
+
 [dev-dependencies]
 # B3a live-substrate proof (examples/v1_wire_smoke.rs): needs a System-program
 # instruction builder (rome-evm isn't deployed on the target validator) and
@@ -68,7 +71,7 @@ rome-obs = { workspace = true }
 solana-system-interface = { workspace = true }
 solana-transaction = "=4.1.6"
 tracing-subscriber = { workspace = true }
-# B4 (spec H): pins the wincode round-trip test to the SAME wire codec
+# Pins the wincode round-trip test to the SAME wire codec
 # `solana-rpc-client`'s `serialize_and_encode` uses for an outgoing tx
 # (`wincode::serialize`) — already in Cargo.lock via solana-rpc-client
 # 4.2.1 / solana-transaction 4.1.6, so this adds no new resolution.

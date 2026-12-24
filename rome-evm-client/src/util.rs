@@ -158,6 +158,18 @@ pub fn load_upgradeable_program (
     }
 }
 
+/// The log collector of one Mollusk measurement run. With `unlimited` off it is the runtime default
+/// (10,000 bytes: a line that would pass the limit is dropped, which can drop the closing
+/// `Heap` line `heap_usage` reads). With it on there is no limit, so the `Heap` line is always
+/// present. It changes only what the measurement can read, never the transaction.
+pub fn measure_log_collector(unlimited: bool) -> Rc<RefCell<LogCollector>> {
+    if unlimited {
+        LogCollector::new_ref_with_limit(None)
+    } else {
+        LogCollector::new_ref()
+    }
+}
+
 pub fn heap_usage(logger: Rc<RefCell<LogCollector>>) -> ProgramResult<u32> {
     let borrow = logger.borrow();
     let lines = borrow.get_recorded_content();
@@ -310,5 +322,58 @@ mod max_allowed_accounts_tests {
     #[test]
     fn accounts_over_64_are_rejected() {
         assert!(check_accounts_len(&emulation_with_n_accounts(65)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod measure_log_tests {
+    use super::*;
+
+    // `measure_unlimited_log`: the runtime drops a log line that would take the log past
+    // 10,000 bytes. In a ~200-600 byte band the big line fits but the closing `Heap` line does
+    // not, and `heap_usage` refused the transaction.
+    fn program_log(collector: &Rc<RefCell<LogCollector>>, lines: &[String]) {
+        let mut c = collector.borrow_mut();
+        for line in lines {
+            c.log(line);
+        }
+    }
+
+    fn big_event_then_heap(event_len: usize) -> Vec<String> {
+        vec![
+            "Program Rome111111111111111111111111111111111111111 invoke [1]".to_string(),
+            format!("Program data: {}", "A".repeat(event_len)),
+            "Program log: Heap 5000".to_string(),
+        ]
+    }
+
+    #[test]
+    fn heap_line_dropped_by_the_default_limit_is_an_error() {
+        let c = measure_log_collector(false);
+        program_log(&c, &big_event_then_heap(9_910));
+        assert!(c.borrow().get_recorded_content().iter().any(|l| l == "Log truncated"));
+        assert!(heap_usage(c).is_err());
+    }
+
+    #[test]
+    fn unlimited_collector_measures_a_log_over_10_kb() {
+        for event_len in [9_910, 9_950, 10_500, 40_000] {
+            let c = measure_log_collector(true);
+            program_log(&c, &big_event_then_heap(event_len));
+            assert!(!c.borrow().get_recorded_content().iter().any(|l| l == "Log truncated"));
+            assert_eq!(heap_usage(c).unwrap(), 5 * 1024, "event of {event_len} bytes");
+        }
+    }
+
+    #[test]
+    fn logs_under_10_kb_measure_the_same_with_and_without_the_limit() {
+        for event_len in [0, 100, 9_000] {
+            let lines = big_event_then_heap(event_len);
+            let (limited, unlimited) = (measure_log_collector(false), measure_log_collector(true));
+            program_log(&limited, &lines);
+            program_log(&unlimited, &lines);
+            assert_eq!(limited.borrow().get_recorded_content(), unlimited.borrow().get_recorded_content());
+            assert_eq!(heap_usage(limited).unwrap(), heap_usage(unlimited).unwrap());
+        }
     }
 }

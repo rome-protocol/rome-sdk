@@ -101,6 +101,13 @@ impl SolanaRpcClient for LoadSplitClient {
         self.next_read().get_account_storage()
     }
 
+    /// One node from the read cursor (the same cursor `get_account_storage` and
+    /// the bounded reads advance), for a caller that must read everything of one
+    /// request from the same node.
+    fn pinned_read_client(&self) -> Option<Arc<dyn SolanaRpcClient>> {
+        Some(Arc::clone(self.next_read()))
+    }
+
     async fn get_latest_blockhash(&self) -> ClientResult<Hash> {
         self.primary().get_latest_blockhash().await
     }
@@ -194,6 +201,18 @@ impl SolanaRpcClient for LoadSplitClient {
 
     async fn get_account_data(&self, pubkey: &Pubkey) -> ClientResult<Vec<u8>> {
         self.primary().get_account_data(pubkey).await
+    }
+
+    /// Bounded reads are emulation account-fetches: they take the read cursor,
+    /// like `get_account_storage`.
+    async fn get_multiple_accounts_sliced(
+        &self,
+        pubkeys: &[Pubkey],
+        slice_len: usize,
+    ) -> ClientResult<Vec<Option<Account>>> {
+        self.next_read()
+            .get_multiple_accounts_sliced(pubkeys, slice_len)
+            .await
     }
 
     async fn get_signature_statuses(
@@ -325,6 +344,25 @@ mod tests {
         async fn get_account_data(&self, _pubkey: &Pubkey) -> ClientResult<Vec<u8>> {
             unimplemented!()
         }
+        /// One account per key; its lamports are the node id, its data length the
+        /// slice length asked for.
+        async fn get_multiple_accounts_sliced(
+            &self,
+            pubkeys: &[Pubkey],
+            slice_len: usize,
+        ) -> ClientResult<Vec<Option<Account>>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(pubkeys
+                .iter()
+                .map(|_| {
+                    Some(Account {
+                        lamports: self.id,
+                        data: vec![0u8; slice_len],
+                        ..Default::default()
+                    })
+                })
+                .collect())
+        }
         async fn get_signature_statuses(
             &self,
             _sigs: &[Signature],
@@ -396,6 +434,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bounded_reads_round_robin_on_the_read_cursor_and_pass_the_slice_through() {
+        let (c0, _, r0) = mock(0);
+        let (c1, _, r1) = mock(1);
+        let split = LoadSplitClient::new(c0, vec![c1]);
+
+        let key = [Pubkey::new_unique()];
+        let mut nodes = Vec::new();
+        for _ in 0..4 {
+            let got = split.get_multiple_accounts_sliced(&key, 7).await.unwrap();
+            let account = got[0].as_ref().expect("one account per key");
+            assert_eq!(account.data.len(), 7, "the slice length reaches the node");
+            nodes.push(account.lamports);
+        }
+        assert_eq!(nodes, vec![0, 1, 0, 1]);
+        assert_eq!(r0.load(Ordering::SeqCst), 2);
+        assert_eq!(r1.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn non_storage_reads_stay_on_primary() {
         let (c0, _, r0) = mock(0);
         let (c1, _, r1) = mock(1);
@@ -458,6 +515,59 @@ mod tests {
             let _ = split.get_account_storage();
         }
         assert_eq!(st0.load(Ordering::SeqCst), 3, "single node serves all emulations");
+    }
+
+    /// One request takes its account storage and its bounded reads from ONE
+    /// node. Taken separately each advances the read cursor, so a request reads
+    /// from two nodes (possibly at two slots); through `pinned_read_client` both
+    /// come from the node the cursor picked.
+    #[tokio::test]
+    #[cfg(feature = "emulator-inproc")]
+    async fn pinned_read_client_serves_storage_and_bounded_reads_from_one_node() {
+        let (c0, st0) = mock_with_storage(0);
+        let (c1, st1) = mock_with_storage(1);
+        let split = LoadSplitClient::new(c0, vec![c1]);
+
+        // Unpinned (the old shape): storage from one node, the slice from the next.
+        let _ = split.get_account_storage(); // node 0
+        let sliced = split
+            .get_multiple_accounts_sliced(&[Pubkey::new_unique()], 3)
+            .await
+            .unwrap(); // node 1
+        assert_eq!(sliced[0].as_ref().unwrap().lamports, 1, "a different node");
+        assert_eq!(st0.load(Ordering::SeqCst), 1);
+        assert_eq!(st1.load(Ordering::SeqCst), 0);
+
+        // Pinned: both from the same node, and the nodes alternate per request.
+        let mut nodes = Vec::new();
+        for _ in 0..4 {
+            let node = split.pinned_read_client().expect("a split client pins a node");
+            let storages_before = (st0.load(Ordering::SeqCst), st1.load(Ordering::SeqCst));
+            let _ = node.get_account_storage();
+            let sliced = node
+                .get_multiple_accounts_sliced(&[Pubkey::new_unique()], 3)
+                .await
+                .unwrap();
+            let on = sliced[0].as_ref().unwrap().lamports;
+            let storages_after = (st0.load(Ordering::SeqCst), st1.load(Ordering::SeqCst));
+            // The storage call landed on the same node the slice came from.
+            let moved = if on == 0 {
+                (storages_after.0 - storages_before.0, storages_after.1 - storages_before.1)
+            } else {
+                (storages_after.1 - storages_before.1, storages_after.0 - storages_before.0)
+            };
+            assert_eq!(moved, (1, 0), "storage and slice on node {on}");
+            nodes.push(on);
+        }
+        assert_eq!(nodes.len(), 4);
+        assert_ne!(nodes[0], nodes[1], "the next request takes the next node");
+    }
+
+    #[tokio::test]
+    async fn a_client_with_one_read_node_pins_nothing() {
+        // Only the split client chooses among nodes; a plain client is its own node.
+        let (c0, _, _) = mock(0);
+        assert!(c0.pinned_read_client().is_none());
     }
 
     #[tokio::test]

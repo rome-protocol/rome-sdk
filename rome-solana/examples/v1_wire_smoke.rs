@@ -11,10 +11,10 @@
 //! trailing instruction targets, so this exercises the real compose / config
 //! / sign chokepoints with no shim.
 //!
-//! B4: this build is v1-only (the legacy-message control leg and its compose
+//! This build is v1-only (the legacy-message control leg and its compose
 //! helper are gone) — no gate-off / interim-sender baseline to compare against.
 //!
-//! B4 M2 (holder-shaped leg, honest scope): after the enum shrink, the
+//! Holder-shaped leg (scope of this check): after the enum shrink, the
 //! nested-transmit `Parallel` step (`TransmitTx::advance`, consumed directly
 //! by `AtomicTxHolder`/`IterativeTxHolder` without going through
 //! `advance_with_version`) now tags `TxVersion::V1` at the source instead of

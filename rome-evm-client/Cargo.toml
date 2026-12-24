@@ -100,9 +100,13 @@ bigdecimal = { workspace = true }
 [dev-dependencies]
 # Parse the price_manager config the way the proxy does in production (YAML).
 serde_yaml = { workspace = true }
+# Paused-time tests of the Rome DEX price source's fallback (`start_paused`).
+tokio = { workspace = true, features = ["test-util"] }
 # Construct jsonrpsee ErrorObjects in the emulator-rpc revert-mapping tests.
 jsonrpsee-types = "0.24"
 # Stage-1 v1-tx tripwire test: capture tracing output + build a byte-faithful
 # undecodable-versioned-tx fixture.
 tracing-subscriber = { workspace = true }
 bincode = { workspace = true }
+# `ExitRevert` for the pre_ix revert test (same git source as rome-evm's own `evm`).
+evm = { git = "https://github.com/rome-protocol/evm.git", branch = "master" }

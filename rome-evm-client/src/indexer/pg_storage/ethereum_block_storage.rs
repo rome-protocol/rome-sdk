@@ -9,9 +9,10 @@ use {
             parsers::block_parser::EthBlock,
             pending_blocks::{PendingBlocks, PendingL1Block, PendingL2Block},
             pg_storage::{
+                read_conn_admitted,
                 transaction_storage::{resolve_tx_identity, TransactionStorage},
                 types::{ReceiptParams, SlotStatus},
-                PgPool,
+                with_conn_admitted, PgPool, ReadAdmission,
             },
             produced_blocks::{BlockParams, ProducedBlocks},
             BlockParseResult, BlockType, TxResult,
@@ -25,7 +26,7 @@ use {
         prelude::*,
         serialize::{self, Output, ToSql},
         sql_types::{self, Array, BigInt, Binary, Integer, Jsonb, Nullable, Text, VarChar},
-        Connection, Queryable, RunQueryDsl, Selectable,
+        Connection, PgConnection, Queryable, RunQueryDsl, Selectable,
     },
     ethers::{
         abi::AbiEncode,
@@ -403,9 +404,23 @@ define_sql_function! {
     fn get_slot_for_eth_block(block_number: BigInt) -> Nullable<BigInt>;
 }
 
+#[derive(QueryableByName)]
+struct FinalizedBlockRow {
+    #[diesel(sql_type = BigInt)]
+    number: i64,
+}
+
 pub struct EthereumBlockStorage {
     pool: Arc<PgPool>,
     transaction_storage: TransactionStorage,
+    /// `pg_reads_off_workers`: run each read on the blocking pool (off by default).
+    pg_reads_off_workers: bool,
+    /// `pg_read_max_in_flight` / `pg_read_max_wait_ms`: bounded admission for reads
+    /// (off by default). See `pg_storage::ReadAdmission`.
+    admission: Option<Arc<ReadAdmission>>,
+    /// `clean_from_slot_removes_logs_and_legs`: `clean_from_slot` also deletes the `evm_log`
+    /// and `evm_tx_sol_tx` rows of the removed slots (off by default).
+    clean_removes_logs_and_legs: bool,
 }
 
 impl EthBlock {
@@ -603,7 +618,123 @@ impl EthereumBlockStorage {
         Self {
             transaction_storage: TransactionStorage::new(pool.clone()),
             pool,
+            pg_reads_off_workers: false,
+            admission: None,
+            clean_removes_logs_and_legs: false,
         }
+    }
+
+    /// Make `clean_from_slot` also delete the `evm_log` and `evm_tx_sol_tx` rows of the
+    /// removed slots (`clean_from_slot_removes_logs_and_legs`; off by default). On calls
+    /// `invalidate_rome_from_slot` (migration `2026-11-04-000002`); off calls the
+    /// `clean_from_slot` procedure.
+    pub fn with_clean_removes_logs_and_legs(mut self, on: bool) -> Self {
+        self.clean_removes_logs_and_legs = on;
+        self
+    }
+
+    /// Bound how many reads may be in flight and how long one may wait for a connection
+    /// (`pg_read_max_in_flight`, `pg_read_max_wait_ms`; off by default). `None` keeps the
+    /// unbounded path. Writes are not affected.
+    pub fn with_read_admission(mut self, admission: Option<Arc<ReadAdmission>>) -> Self {
+        self.transaction_storage = self
+            .transaction_storage
+            .with_read_admission(admission.clone());
+        self.admission = admission;
+        self
+    }
+
+    /// Cap the matching logs and the estimated response bytes one `get_logs` may return
+    /// (`get_logs_max_logs`, `get_logs_max_response_bytes`; off by default).
+    pub fn with_get_logs_limits(
+        mut self,
+        max_logs: Option<usize>,
+        max_response_bytes: Option<usize>,
+    ) -> Self {
+        self.transaction_storage = self
+            .transaction_storage
+            .with_get_logs_limits(max_logs, max_response_bytes);
+        self
+    }
+
+    /// Give receipt logs the same `logIndex` as `eth_getLogs` (`receipt_log_index_fix`;
+    /// off by default). Off keeps the old receipt `logIndex`.
+    pub fn with_receipt_log_index_fix(mut self, on: bool) -> Self {
+        self.transaction_storage = self.transaction_storage.with_receipt_log_index_fix(on);
+        self
+    }
+
+    /// Answer a lookup by the old id of a Solana-wallet tx stored under a sender-bound id
+    /// (`solana_v1_old_id_lookup`; off by default). Reads only; needs migration 2026-11-18-000000.
+    pub fn with_solana_v1_old_id_lookup(mut self, on: bool) -> Self {
+        self.transaction_storage = self.transaction_storage.with_solana_v1_old_id_lookup(on);
+        self
+    }
+
+    /// Write a leg for every EVM tx of a Solana tx (`one_leg_per_evm_tx`; off by default).
+    /// Off writes only the first EVM tx's leg per Solana tx, as before.
+    pub fn with_one_leg_per_evm_tx(mut self, on: bool) -> Self {
+        self.transaction_storage = self.transaction_storage.with_one_leg_per_evm_tx(on);
+        self
+    }
+
+    /// Run every read on the blocking pool instead of a tokio worker
+    /// (`pg_reads_off_workers`; off by default). Off keeps today's inline path.
+    /// Writes are not affected.
+    pub fn with_pg_reads_off_workers(mut self, on: bool) -> Self {
+        self.transaction_storage = self.transaction_storage.with_pg_reads_off_workers(on);
+        self.pg_reads_off_workers = on;
+        self
+    }
+
+    /// Serve `eth_getLogs` from the index-bounds SQL function (`get_logs_index_bounds`;
+    /// off by default). Off keeps the old `get_logs_for_block_range_filtered` call.
+    pub fn with_get_logs_index_bounds(mut self, on: bool) -> Self {
+        self.transaction_storage = self.transaction_storage.with_get_logs_index_bounds(on);
+        self
+    }
+
+    /// Startup guard for `get_logs_index_bounds` (setting `get_logs_index_bounds_guard`):
+    /// the index-bounds and stop-at-cap `eth_getLogs` SQL are exact only where a block's
+    /// number equals its Solana slot, so on a chain where any `eth_block` row has another
+    /// number the guard refuses to start. The scan is bounded by a 300 s
+    /// statement timeout of its own, set for this one transaction only.
+    pub fn ensure_block_numbers_equal_slots(pool: &PgPool) -> ProgramResult<()> {
+        #[derive(QueryableByName)]
+        struct Misaligned {
+            #[diesel(sql_type = BigInt)]
+            slot_number: i64,
+            #[diesel(sql_type = BigInt)]
+            number: i64,
+        }
+
+        let mut conn = pool.get()?;
+        let rows: Vec<Misaligned> = conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            diesel::sql_query("SET LOCAL statement_timeout = '300s'").execute(conn)?;
+            diesel::sql_query(
+                "SELECT slot_number, (params).number AS number FROM eth_block \
+                 WHERE (params).number IS NOT NULL AND (params).number <> slot_number LIMIT 1",
+            )
+            .load(conn)
+        })?;
+        match rows.first() {
+            None => Ok(()),
+            Some(r) => Err(Custom(format!(
+                "get_logs_index_bounds is on, but eth_block holds block number {} in slot {}: \
+                 the index-bounds eth_getLogs query is exact only where block number == slot \
+                 (parse_mode single_state_slot_aligned); turn get_logs_index_bounds off for this chain",
+                r.number, r.slot_number
+            ))),
+        }
+    }
+
+    /// One read, on the path `pg_reads_off_workers` picks. See `pg_storage::read_conn`.
+    async fn read<T, F>(&self, f: F) -> ProgramResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut PgConnection) -> ProgramResult<T> + Send + 'static,
+    {
+        read_conn_admitted(&self.pool, self.pg_reads_off_workers, &self.admission, f).await
     }
 }
 
@@ -690,10 +821,14 @@ impl crate::indexer::EthereumBlockStorage for EthereumBlockStorage {
         let mut produced_blocks = BTreeMap::new();
         let mut pending_blocks = PendingBlocks::default();
 
-        for tx in pending_transactions_with_slot_statuses2
-            .select(PendingTx::as_select())
-            .load::<PendingTx>(&mut self.pool.get()?)?
-        {
+        let pending_txs = self
+            .read(|conn| {
+                Ok(pending_transactions_with_slot_statuses2
+                    .select(PendingTx::as_select())
+                    .load::<PendingTx>(conn)?)
+            })
+            .await?;
+        for tx in pending_txs {
             let block_id: EthBlockId = (tx.slot_number as Slot, tx.slot_block_idx as usize);
             if tx.slot_status == SlotStatus::Finalized {
                 finalized_blocks
@@ -749,11 +884,14 @@ impl crate::indexer::EthereumBlockStorage for EthereumBlockStorage {
         to_slot: Slot,
         last_known_block: U64,
     ) -> ProgramResult<Option<ReproduceParams>> {
-        let rows: Vec<ReproducedBlockRow> =
-            diesel::sql_query("SELECT * FROM reproduce_blocks2($1, $2)")
-                .bind::<BigInt, _>(from_slot as i64)
-                .bind::<BigInt, _>(to_slot as i64)
-                .load(&mut self.pool.get()?)?;
+        let rows: Vec<ReproducedBlockRow> = self
+            .read(move |conn| {
+                Ok(diesel::sql_query("SELECT * FROM reproduce_blocks2($1, $2)")
+                    .bind::<BigInt, _>(from_slot as i64)
+                    .bind::<BigInt, _>(to_slot as i64)
+                    .load(conn)?)
+            })
+            .await?;
 
         let mut pending_blocks = PendingBlocks::default();
         let mut expected_results = ProducedBlocks::default();
@@ -834,14 +972,37 @@ impl crate::indexer::EthereumBlockStorage for EthereumBlockStorage {
     }
 
     async fn latest_block(&self) -> ProgramResult<Option<U64>> {
-        Ok(diesel::select(latest_eth_block())
-            .get_result::<Option<i64>>(&mut self.pool.get()?)?
+        Ok(self
+            .read(|conn| Ok(diesel::select(latest_eth_block()).get_result::<Option<i64>>(conn)?))
+            .await?
             .map(|v| v.into()))
     }
 
+    async fn finalized_block(&self) -> ProgramResult<Option<U64>> {
+        // Newest produced eth block that sits in a Solana slot the indexer marked
+        // Finalized. The slot of a block is eth_block.slot_number (EthBlockId.0).
+        // Always on the blocking pool (as before), now inside read admission when it is on.
+        let rows: Vec<FinalizedBlockRow> =
+            with_conn_admitted(&self.pool, &self.admission, |conn| {
+                Ok(diesel::sql_query(
+                    "SELECT (e.params).number AS number FROM eth_block e \
+                 JOIN sol_slot s ON s.slot_number = e.slot_number \
+                 WHERE s.status = 'Finalized'::slotstatus AND (e.params).number IS NOT NULL \
+                 ORDER BY e.slot_number DESC, e.slot_block_idx DESC LIMIT 1",
+                )
+                .get_results(conn)?)
+            })
+            .await?;
+        Ok(rows.first().map(|r| U64::from(r.number as u64)))
+    }
+
     async fn get_block_number(&self, hash: &H256) -> ProgramResult<Option<U64>> {
-        Ok(diesel::select(get_block_number(hash.encode_hex()))
-            .get_result::<Option<i64>>(&mut self.pool.get()?)?
+        let hash = hash.encode_hex();
+        Ok(self
+            .read(move |conn| {
+                Ok(diesel::select(get_block_number(hash)).get_result::<Option<i64>>(conn)?)
+            })
+            .await?
             .map(|v| v.into()))
     }
 
@@ -850,10 +1011,13 @@ impl crate::indexer::EthereumBlockStorage for EthereumBlockStorage {
         number: U64,
         full_transactions: bool,
     ) -> ProgramResult<Option<BlockType>> {
-        let block_header: Vec<BlockHeaderRow> =
-            diesel::sql_query("SELECT * FROM get_block_header2($1)")
-                .bind::<BigInt, _>(number.as_u64() as i64)
-                .load(&mut self.pool.get()?)?;
+        let block_header: Vec<BlockHeaderRow> = self
+            .read(move |conn| {
+                Ok(diesel::sql_query("SELECT * FROM get_block_header2($1)")
+                    .bind::<BigInt, _>(number.as_u64() as i64)
+                    .load(conn)?)
+            })
+            .await?;
 
         if block_header.is_empty() {
             return Ok(None);
@@ -869,10 +1033,13 @@ impl crate::indexer::EthereumBlockStorage for EthereumBlockStorage {
         let block_header = EthBlock::from_block_header_row(block_header.first().unwrap())?;
 
         Ok(Some(if full_transactions {
-            let rows: Vec<BlockTransactionRow> =
-                diesel::sql_query("SELECT * FROM get_block_transactions($1)")
-                    .bind::<BigInt, _>(number.as_u64() as i64)
-                    .load(&mut self.pool.get()?)?;
+            let rows: Vec<BlockTransactionRow> = self
+                .read(move |conn| {
+                    Ok(diesel::sql_query("SELECT * FROM get_block_transactions($1)")
+                        .bind::<BigInt, _>(number.as_u64() as i64)
+                        .load(conn)?)
+                })
+                .await?;
 
             let mut txs = Vec::with_capacity(rows.len());
             for row in rows {
@@ -903,10 +1070,15 @@ impl crate::indexer::EthereumBlockStorage for EthereumBlockStorage {
                 ..block_header.get_block_base()
             })
         } else {
-            let txs: Vec<BlockTransactionHashRow> =
-                diesel::sql_query("SELECT * FROM get_block_transaction_hashes($1)")
-                    .bind::<BigInt, _>(number.as_u64() as i64)
-                    .load(&mut self.pool.get()?)?;
+            let txs: Vec<BlockTransactionHashRow> = self
+                .read(move |conn| {
+                    Ok(
+                        diesel::sql_query("SELECT * FROM get_block_transaction_hashes($1)")
+                            .bind::<BigInt, _>(number.as_u64() as i64)
+                            .load(conn)?,
+                    )
+                })
+                .await?;
 
             let txs = txs
                 .iter()
@@ -965,8 +1137,9 @@ impl crate::indexer::EthereumBlockStorage for EthereumBlockStorage {
     }
 
     async fn get_max_slot_produced(&self) -> ProgramResult<Option<Slot>> {
-        Ok(diesel::select(get_max_slot_produced())
-            .get_result::<Option<i64>>(&mut self.pool.get()?)?
+        Ok(self
+            .read(|conn| Ok(diesel::select(get_max_slot_produced()).get_result::<Option<i64>>(conn)?))
+            .await?
             .map(|v| v as Slot))
     }
 
@@ -994,15 +1167,24 @@ impl crate::indexer::EthereumBlockStorage for EthereumBlockStorage {
     }
 
     async fn get_slot_for_eth_block(&self, block_number: U64) -> ProgramResult<Option<Slot>> {
-        Ok(
-            diesel::select(get_slot_for_eth_block(block_number.as_u64() as i64))
-                .get_result::<Option<i64>>(&mut self.pool.get()?)?
-                .map(|res| res as Slot),
-        )
+        Ok(self
+            .read(move |conn| {
+                Ok(
+                    diesel::select(get_slot_for_eth_block(block_number.as_u64() as i64))
+                        .get_result::<Option<i64>>(conn)?,
+                )
+            })
+            .await?
+            .map(|res| res as Slot))
     }
 
     async fn clean_from_slot(&self, from_slot: Slot) -> ProgramResult<()> {
-        diesel::sql_query("CALL clean_from_slot($1)")
+        let call = if self.clean_removes_logs_and_legs {
+            "CALL invalidate_rome_from_slot($1)"
+        } else {
+            "CALL clean_from_slot($1)"
+        };
+        diesel::sql_query(call)
             .bind::<BigInt, _>(from_slot as i64)
             .execute(&mut self.pool.get()?)?;
 
@@ -1090,5 +1272,59 @@ mod receipt_params_tests {
         assert_eq!(rp[2].1.tx_index, 2);
         assert_eq!(rp[2].1.block_gas_used, U256::from(30u64));
         assert_eq!(rp[2].1.first_log_index, U256::from(3u64));
+    }
+}
+
+#[cfg(test)]
+mod read_admission_routing_tests {
+    use {
+        super::*,
+        crate::indexer::{pg_storage::READ_OVERLOAD_MARKER, EthereumBlockStorage as _},
+        r2d2::Pool,
+        std::time::Duration,
+    };
+
+    /// A pool that never connects: a read admission refuses never reaches it, a read it
+    /// admits fails at the checkout.
+    fn unconnected_pool() -> Arc<PgPool> {
+        Arc::new(
+            Pool::builder()
+                .max_size(1)
+                .connection_timeout(Duration::from_millis(100))
+                .build_unchecked(diesel::r2d2::ConnectionManager::<PgConnection>::new(
+                    "postgres://nobody@127.0.0.1:1/none",
+                )),
+        )
+    }
+
+    fn is_overload<T: Debug>(r: ProgramResult<T>) -> bool {
+        format!("{:?}", r.expect_err("expected an error")).contains(READ_OVERLOAD_MARKER)
+    }
+
+    /// With read admission on and full, every kind of read the proxy makes is refused at
+    /// the storage with the overload error: the plain reads, `finalized_block` and
+    /// `get_logs` (which always run on the blocking pool). With it off none is.
+    #[tokio::test]
+    async fn every_read_goes_through_admission_when_it_is_on() {
+        let admission = ReadAdmission::new(1, None).expect("on");
+        let _held = admission.permits.clone().try_acquire_owned().unwrap();
+        let on = EthereumBlockStorage::new(unconnected_pool())
+            .with_read_admission(Some(admission.clone()));
+        let off = EthereumBlockStorage::new(unconnected_pool());
+
+        assert!(is_overload(on.latest_block().await));
+        assert!(is_overload(on.finalized_block().await));
+        assert!(is_overload(on.get_block_number(&H256::zero()).await));
+        assert!(is_overload(
+            on.get_block_tx_count_by_number(U64::one()).await
+        ));
+        assert!(is_overload(
+            on.get_logs(U64::one(), U64::one(), &[], &[]).await
+        ));
+
+        assert!(!is_overload(off.latest_block().await));
+        assert!(!is_overload(off.finalized_block().await));
+        assert!(!is_overload(off.get_block_number(&H256::zero()).await));
+        assert!(!is_overload(off.get_logs(U64::one(), U64::one(), &[], &[]).await));
     }
 }

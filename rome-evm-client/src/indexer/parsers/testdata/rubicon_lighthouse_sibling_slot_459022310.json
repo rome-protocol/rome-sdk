@@ -1,0 +1,152 @@
+{
+ "_note": "Rubicon (Rome chain 7531, mainnet, program RomePq9X3iAoTr813HR7uRarafFDUJty6GdiEceYpzX) Solana tx, shape lighthouse_sibling: a Lighthouse instruction appended as a sibling of the Rome instruction. Raw getTransaction result (encoding base64, maxSupportedTransactionVersion 1, commitment confirmed). Fixture for rome_program_logs_only: parsed with the setting off and on, the results must be equal.",
+ "signature": "4e6CDbv3duL3sRboLEdvu5mz7eZVvhya4Qko34Zq6CyshD18CPHPiGht7rdwCjNH4YwyK3vzZEwqiF2U6cvkfB3h",
+ "result": {
+  "transaction": [
+   "AbYJHZdgj1b7Jq76bKlm5s6wDX83IzAH6spQ3aJX+81gXBXsO340rXtfjzg1bw2CDIVozs7KxMF6Vwrgpt9aNgQBAAYMVeswEmHeL/+SeB3sjvkt15d0weBd5pgUaFWbQPaTuK4FThMGVahs4sAPK2nKiQ0RLwYZ6E+etimOptgS81cqmyQ/OkMaakVEZj89IXvT+kjzssy3bdtTe1+fwhKVvcNhW4ZAQDYn4KiqV/FGre2gVEgDiFtBi6G+hNW/2fLechXlOByJltF6rFmzdq12yAbwKQW2pwM62leHKpzEyq7sNPS0pEVOdT+rFdLSaL056EeN2/7/kzJeAt5SnTOsuOOPAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADBkZv5SEXMv/srbpyw5vnvIzlu8X3EmssQ5s6QAAAAATfrXli/7Hdkl0Kn7Xm0AzmGVuouzqR/QfvmGDF6Xu4BlrSdvIWsHyjj60NGgAcjtRWZBn3Ya+3s+C/JzWsp2wG3fbh12Whk9nL4UbO63msHLSF7V9bN5E6jPWFfv8Aqcb6evO+2606PWXzaqvJdDGxu+TC0vbg5HymAgNFL11hoL1v1B5x9hnIDLsrgpXYdQwkx5EYu/YH24lRiiR/t6gFBwAFAoAaBgAHAAkD2LgFAAAAAAAJCQYEAQACCwUDCm4Bax0AAAAAAAB++GKgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACUtvSuCJAc65jrZTXkofEuyxQ1m3mUtvSuCJAc65jrZTXkofEuyxQ1m3mIDeC2s6dkAACIDeC2s6dkAACCUgiAgAgBABoGBAMAmshOCwAAAAAEAwAAAQAAAAAAAAAAAAgBAxsKBAQC3vQEAQAAAAAEAwAABgAAAAAAAAAABQg=",
+   "base64"
+  ],
+  "meta": {
+   "err": null,
+   "status": {
+    "Ok": null
+   },
+   "fee": 155000,
+   "preBalances": [
+    194867538,
+    890880,
+    1076960,
+    1488440,
+    1252800,
+    2039280,
+    1,
+    1,
+    2665447,
+    1141440,
+    230130698,
+    556483286048
+   ],
+   "postBalances": [
+    194712538,
+    890880,
+    1076960,
+    1488440,
+    1252800,
+    2039280,
+    1,
+    1,
+    2665447,
+    1141440,
+    230130698,
+    556483286048
+   ],
+   "innerInstructions": [
+    {
+     "index": 2,
+     "instructions": [
+      {
+       "programIdIndex": 10,
+       "accounts": [
+        3,
+        11,
+        5,
+        0
+       ],
+       "data": "gvPShZQhKrzGM",
+       "stackHeight": 2
+      }
+     ]
+    }
+   ],
+   "logMessages": [
+    "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+    "Program ComputeBudget111111111111111111111111111111 success",
+    "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+    "Program ComputeBudget111111111111111111111111111111 success",
+    "Program RomePq9X3iAoTr813HR7uRarafFDUJty6GdiEceYpzX invoke [1]",
+    "Program log: Instruction: deposit",
+    "Program data: Q0hBSU5fSUQ= ax0AAAAAAAA=",
+    "Program data: RVhJVF9SRUFTT04= AA== EAAAAAAAAAA= U3VjY2VlZChTdG9wcGVkKQ== ",
+    "Program data: U0xPVA== 5h9cGwAAAAA=",
+    "Program data: VElNRVNUQU1Q jK3WagAAAAA=",
+    "Program data: R0FTX1ZBTFVF AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "Program data: R0FTX1BSSUNF AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA invoke [2]",
+    "Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA consumed 105 of 364747 compute units",
+    "Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA success",
+    "Program log: Heap 4242",
+    "Program RomePq9X3iAoTr813HR7uRarafFDUJty6GdiEceYpzX consumed 36479 of 399700 compute units",
+    "Program RomePq9X3iAoTr813HR7uRarafFDUJty6GdiEceYpzX success",
+    "Program L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95 invoke [1]",
+    "Program L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95 consumed 1818 of 363221 compute units",
+    "Program L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95 success",
+    "Program L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95 invoke [1]",
+    "Program L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95 consumed 7952 of 361403 compute units",
+    "Program L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95 success"
+   ],
+   "preTokenBalances": [
+    {
+     "accountIndex": 3,
+     "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+     "uiTokenAmount": {
+      "uiAmount": 19.102184,
+      "decimals": 6,
+      "amount": "19102184",
+      "uiAmountString": "19.102184"
+     },
+     "owner": "6nPf2MZCFoP3cByzNrmwM8FMMeTqJUUnDt9dGssW4n4d",
+     "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+     "accountIndex": 5,
+     "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+     "uiTokenAmount": {
+      "uiAmount": 418.0155,
+      "decimals": 6,
+      "amount": "418015500",
+      "uiAmountString": "418.0155"
+     },
+     "owner": "Mi66PcoUbXCAxuRT6KmCoDcqTnBrY9Z1HhuZr8cunLA",
+     "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    }
+   ],
+   "postTokenBalances": [
+    {
+     "accountIndex": 3,
+     "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+     "uiTokenAmount": {
+      "uiAmount": 18.102184,
+      "decimals": 6,
+      "amount": "18102184",
+      "uiAmountString": "18.102184"
+     },
+     "owner": "6nPf2MZCFoP3cByzNrmwM8FMMeTqJUUnDt9dGssW4n4d",
+     "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+     "accountIndex": 5,
+     "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+     "uiTokenAmount": {
+      "uiAmount": 419.0155,
+      "decimals": 6,
+      "amount": "419015500",
+      "uiAmountString": "419.0155"
+     },
+     "owner": "Mi66PcoUbXCAxuRT6KmCoDcqTnBrY9Z1HhuZr8cunLA",
+     "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    }
+   ],
+   "rewards": [],
+   "loadedAddresses": {
+    "writable": [],
+    "readonly": []
+   },
+   "computeUnitsConsumed": 46549,
+   "costUnits": 49737
+  },
+  "version": "legacy",
+  "slot": 459022310,
+  "transactionIndex": 7,
+  "blockTime": 1792454028
+ }
+}

@@ -5,7 +5,8 @@ use {
             origination::Origination,
             parsers::{
                 block_parser::TxResult,
-                tx_parser::{FinalizedTx, ParsedTxStep, ParsedTxs, SolLeg, TxParser},
+                tx_parser::{instr_order_key, FinalizedTx, ParsedTxStep, ParsedTxs, SolLeg, TxParser},
+                unsigned_tx::{derive_synthetic_sender, solana_v1_tx_id},
             },
         },
     },
@@ -16,7 +17,7 @@ use {
     },
     ethers::{
         prelude::{TxHash, U256,},
-        types::{Transaction, U64},
+        types::{Transaction, H256, U64},
     },
     rlp::{Decodable, Rlp},
     solana_sdk::{clock::Slot, pubkey::Pubkey, signature::Signature as SolSignature},
@@ -80,6 +81,8 @@ pub enum EvmTx {
         legs: Vec<SolLeg>,
         origination: Origination,
         solana_signer: Option<Pubkey>,
+        /// See `FinalizedTx::signing_hash`.
+        signing_hash: Option<H256>,
     },
     BigEvmTx {
         holder_data: Vec<u8>,
@@ -91,11 +94,21 @@ pub enum EvmTx {
     },
 }
 
+/// What `EvmTx::build` makes of an entry.
+pub struct BuiltEvmTx {
+    pub transaction: Transaction,
+    pub sol_txs: Vec<(Slot, SolSignature)>,
+    pub origination: Origination,
+    pub solana_signer: Option<Pubkey>,
+    pub signing_hash: Option<H256>,
+}
+
 impl EvmTx {
     pub fn new_small_tx(
         transaction: Transaction,
         origination: Origination,
         solana_signer: Option<Pubkey>,
+        signing_hash: Option<H256>,
     ) -> Self {
         Self::SmallEvmTx {
             transaction,
@@ -103,6 +116,7 @@ impl EvmTx {
             legs: Vec::new(),
             origination,
             solana_signer,
+            signing_hash,
         }
     }
 
@@ -160,40 +174,55 @@ impl EvmTx {
         }
     }
 
-    #[allow(clippy::type_complexity)]
-    pub fn build(
-        &self,
-    ) -> ProgramResult<(
-        Transaction,
-        Vec<(Slot, SolSignature)>,
-        Origination,
-        Option<Pubkey>,
-    )> {
+    /// The EVM tx this entry stands for. `wallet` is the Solana wallet an Ed25519 verifier
+    /// authorised for the holder's `key` (the args hash, which is also `keccak256(0x02 ||
+    /// body)`) on the result being finalized: when the assembled holder body is an unsigned
+    /// EIP-1559 body, the tx is the wallet's (`SolanaUnsigned`, synthetic `from`, sender-bound
+    /// id, `key` kept as `signing_hash`). A signed body ignores it, and `None` is today's tx
+    /// exactly (an unsigned body then keeps hash 0 and from 0).
+    pub fn build(&self, key: &TxHash, wallet: Option<Pubkey>) -> ProgramResult<BuiltEvmTx> {
         match self {
             EvmTx::SmallEvmTx {
                 transaction,
                 sol_txs,
                 origination,
                 solana_signer,
+                signing_hash,
                 ..
-            } => Ok((
-                transaction.clone(),
-                sol_txs.clone(),
-                *origination,
-                *solana_signer,
-            )),
+            } => Ok(BuiltEvmTx {
+                transaction: transaction.clone(),
+                sol_txs: sol_txs.clone(),
+                origination: *origination,
+                solana_signer: *solana_signer,
+                signing_hash: *signing_hash,
+            }),
             EvmTx::BigEvmTx {
                 holder_data,
                 sol_txs,
                 origination,
                 solana_signer,
                 ..
-            } => Ok((
-                decode_transaction_from_rlp(&Rlp::new(holder_data.as_slice()))?,
-                sol_txs.clone(),
-                *origination,
-                *solana_signer,
-            )),
+            } => {
+                let mut transaction = decode_transaction_from_rlp(&Rlp::new(holder_data.as_slice()))?;
+                let (mut origination, mut solana_signer, mut signing_hash) =
+                    (*origination, *solana_signer, None);
+                if let Some(wallet) = wallet {
+                    if matches!(Tx::tx_type(holder_data.as_slice())?, TxType::Eip1559unsigned(_)) {
+                        transaction.hash = solana_v1_tx_id(key, &wallet);
+                        transaction.from = derive_synthetic_sender(&wallet);
+                        origination = Origination::SolanaUnsigned;
+                        solana_signer = Some(wallet);
+                        signing_hash = Some(*key);
+                    }
+                }
+                Ok(BuiltEvmTx {
+                    transaction,
+                    sol_txs: sol_txs.clone(),
+                    origination,
+                    solana_signer,
+                    signing_hash,
+                })
+            }
         }
     }
 
@@ -222,8 +251,12 @@ impl EvmTx {
 /// Per-`tx_idx` result entry: `(instr_idx, result)`. `instr_idx` is the
 /// originating instruction's position within its Solana tx — carried as the
 /// secondary ordering key so `finalize_slot` can keep two EVM txs synthesized
-/// from one Solana tx (same `tx_idx`, different `instr_idx`) distinct.
-type SlotTxResult = (usize, Option<TxResult>);
+/// from one Solana tx (same `tx_idx`, different `instr_idx`) distinct. The third part is the
+/// wallet a holder route's Ed25519 verifier authorised for THIS result (`BigTx::solana_signer`
+/// with `solana_v1_sender_bound_id_slot` reached; `None` otherwise). It rides with each result
+/// and never on the shared `EvmTx`: two wallets sending the same large body in one slot share
+/// the entry (chunks carry no verifier), and each result must keep its own wallet.
+type SlotTxResult = (usize, Option<TxResult>, Option<Pubkey>);
 
 pub struct DefaultTxParser {
     // Transaction Hash -> EvmTx
@@ -262,7 +295,7 @@ impl DefaultTxParser {
             .get(hash)
             .map(|tx| tx.legs().to_vec())
             .unwrap_or_default();
-        legs.sort_by_key(|l| (l.slot, l.tx_idx, l.instr_idx));
+        legs.sort_by_key(|l| (l.slot, l.tx_idx, instr_order_key(l.instr_idx as usize)));
         legs
     }
 }
@@ -284,6 +317,8 @@ impl TxParser for DefaultTxParser {
                     ex_tx_results.retain(|ex_tx_idx, ex_tx_result| {
                         if let Some(new_tx_step) = new_tx_steps.get(ex_tx_idx) {
                             let new_tx_result = new_tx_step.result();
+                            // The wallet of this result follows the re-parse, like the result.
+                            ex_tx_result.2 = new_tx_step.holder_wallet();
                             if !new_tx_result.eq(&ex_tx_result.1) {
                                 tracing::warn!(
                                     "Transaction {:?} result on slot {slot_number} \
@@ -328,6 +363,7 @@ impl TxParser for DefaultTxParser {
                 // arm moves `tx` out). Rides in the results_by_slot value as the
                 // finalize secondary ordering key.
                 let instr_idx = tx_step.instr_idx();
+                let holder_wallet = tx_step.holder_wallet();
 
                 match tx_step {
                     ParsedTxStep::SmallTx {
@@ -335,11 +371,14 @@ impl TxParser for DefaultTxParser {
                         sol_tx,
                         origination,
                         solana_signer,
+                        signing_hash,
                         ..
                     } => {
                         self.transactions_by_hash
                             .entry(tx_hash)
-                            .or_insert_with(|| EvmTx::new_small_tx(tx, origination, solana_signer))
+                            .or_insert_with(|| {
+                                EvmTx::new_small_tx(tx, origination, solana_signer, signing_hash)
+                            })
                             .add_sol_tx(slot_number, tx_idx, instr_idx, sol_tx);
                     }
 
@@ -349,6 +388,13 @@ impl TxParser for DefaultTxParser {
                         solana_signer,
                         ..
                     } => {
+                        // A holder route's wallet is a per-result candidate (see
+                        // `SlotTxResult`), not a property of the shared entry.
+                        let (origination, solana_signer) = if holder_wallet.is_some() {
+                            (Origination::Ecdsa, None)
+                        } else {
+                            (origination, solana_signer)
+                        };
                         self.transactions_by_hash
                             .entry(tx_hash)
                             .or_insert_with(|| EvmTx::new_big_tx(origination, solana_signer))
@@ -383,7 +429,7 @@ impl TxParser for DefaultTxParser {
                     .entry(tx_hash)
                     .or_default()
                     .entry(tx_idx)
-                    .or_insert((instr_idx, tx_result));
+                    .or_insert((instr_idx, tx_result, holder_wallet));
             }
         }
 
@@ -395,7 +441,7 @@ impl TxParser for DefaultTxParser {
             for (tx_hash, tx_results) in slot_results {
                 let mut slot_complete = true;
                 // value is `(instr_idx, Option<TxResult>)`; completeness keys on the result.
-                for (_instr_idx, tx_result) in tx_results.values() {
+                for (_instr_idx, tx_result, _wallet) in tx_results.values() {
                     if tx_result.is_some() {
                         if let Some(tx) = self.transactions_by_hash.get(tx_hash) {
                             slot_complete &= tx.is_data_complete();
@@ -424,21 +470,22 @@ impl TxParser for DefaultTxParser {
         let mut results: BTreeMap<(usize, usize), FinalizedTx> = BTreeMap::new();
         if let Some(slot_txs) = self.results_by_slot.get(&slot_number) {
             for (tx_hash, tx_results) in slot_txs {
-                for (tx_idx, (instr_idx, tx_result)) in tx_results {
+                for (tx_idx, (instr_idx, tx_result, wallet)) in tx_results {
                     if let Some(tx_result) = tx_result {
                         if let Some(tx) = self.transactions_by_hash.get(tx_hash) {
                             if tx.is_data_complete() {
                                 let legs = tx.legs().to_vec();
-                                let (tx, sol_txs, origination, solana_signer) = tx.build()?;
+                                let built = tx.build(tx_hash, *wallet)?;
                                 results.insert(
-                                    (*tx_idx, *instr_idx),
+                                    (*tx_idx, instr_order_key(*instr_idx)),
                                     FinalizedTx {
-                                        tx,
+                                        tx: built.transaction,
                                         tx_result: tx_result.clone(),
-                                        sol_txs,
+                                        sol_txs: built.sol_txs,
                                         legs,
-                                        origination,
-                                        solana_signer,
+                                        origination: built.origination,
+                                        solana_signer: built.solana_signer,
+                                        signing_hash: built.signing_hash,
                                     },
                                 );
                                 break; // stop iterating over results of current tx_hash
@@ -574,6 +621,7 @@ mod test {
                 instr_idx: 2,
                 origination: Origination::SolanaUnsigned,
                 solana_signer: None,
+                signing_hash: None,
             });
         slot_txs
             .entry(hash3)
@@ -586,6 +634,7 @@ mod test {
                 instr_idx: 3,
                 origination: Origination::SolanaUnsigned,
                 solana_signer: None,
+                signing_hash: None,
             });
 
         tx_parser
@@ -627,6 +676,7 @@ mod test {
                 tx_result: Some(tx_result.clone()),
                 origination: Origination::Ecdsa,
                 solana_signer: None,
+                signing_hash: None,
             });
 
         tx_parser
@@ -643,6 +693,7 @@ mod test {
             legs: chain_txs[0].legs.clone(),
             origination: Origination::Ecdsa,
             solana_signer: None,
+            signing_hash: None,
         }));
     }
 
@@ -676,6 +727,7 @@ mod test {
                     tx_result,
                     origination: Origination::Ecdsa,
                     solana_signer: None,
+                    signing_hash: None,
                 });
         }
 
@@ -694,6 +746,7 @@ mod test {
             legs: chain_txs[0].legs.clone(),
             origination: Origination::Ecdsa,
             solana_signer: None,
+            signing_hash: None,
         }));
     }
 
@@ -719,6 +772,7 @@ mod test {
                 tx_result: Some(tx_result),
                 origination: Origination::Ecdsa,
                 solana_signer: None,
+                signing_hash: None,
             });
         tx_parser
             .register_slot_transactions(slot_number, slot_txs.clone())
@@ -753,6 +807,7 @@ mod test {
                 tx_result: Some(tx_result.clone()),
                 origination: Origination::Ecdsa,
                 solana_signer: None,
+                signing_hash: None,
             });
 
         tx_parser
@@ -842,6 +897,7 @@ mod test {
             legs: chain_txs[0].legs.clone(),
             origination: Origination::Ecdsa,
             solana_signer: None,
+            signing_hash: None,
         }));
     }
 
@@ -995,6 +1051,7 @@ mod test {
             legs: chain_txs[0].legs.clone(),
             origination: Origination::Ecdsa,
             solana_signer: None,
+            signing_hash: None,
         }));
     }
 
@@ -1019,6 +1076,7 @@ mod test {
                 tx_result: Some(tx_result.clone()),
                 origination: Origination::Ecdsa,
                 solana_signer: None,
+                signing_hash: None,
             });
 
         tx_parser
@@ -1054,6 +1112,7 @@ mod test {
                 tx_result: Some(new_tx_result.clone()),
                 origination: Origination::Ecdsa,
                 solana_signer: None,
+                signing_hash: None,
             });
 
         tx_parser

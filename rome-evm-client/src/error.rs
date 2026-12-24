@@ -152,19 +152,30 @@ pub enum RomeEvmError {
 
 impl From<ClientError> for RomeEvmError {
     fn from(e: ClientError) -> RomeEvmError {
-        RomeEvmError::RpcClientError(e)
+        // Every `?` on a Solana RPC call lands here, and the error is logged and
+        // returned to the JSON-RPC caller: drop provider URLs (API keys ride in the
+        // path/query) but keep the kind, so classifiers still work.
+        RomeEvmError::RpcClientError(rome_solana::redact::sanitize_client_error(e))
     }
 }
 
 impl From<RomeProgramError> for RomeEvmError {
     fn from(e: RomeProgramError) -> RomeEvmError {
+        // Same scrub for the `ClientError` the program crate carries.
+        let e = match e {
+            RomeProgramError::RpcClientError(ce) => {
+                RomeProgramError::RpcClientError(rome_solana::redact::sanitize_client_error(ce))
+            }
+            other => other,
+        };
         RomeEvmError::RomeProgramError(e)
     }
 }
 
 impl From<mollusk::error::MolluskError> for RomeEvmError {
     fn from(e: mollusk::error::MolluskError) -> RomeEvmError {
-        RomeEvmError::RomeProgramError(e.into())
+        // Through `From<RomeProgramError>` so the ClientError scrub applies.
+        RomeProgramError::from(e).into()
     }
 }
 
@@ -240,10 +251,74 @@ impl From<crate::emulator_backend::EmulatorBackendError> for RomeEvmError {
 
         match e {
             #[cfg(feature = "emulator-inproc")]
-            EmulatorBackendError::Rome(inner) => RomeEvmError::RomeProgramError(inner),
+            // `.into()` goes through `From<RomeProgramError>` (URL scrub).
+            EmulatorBackendError::Rome(inner) => inner.into(),
             #[cfg(any(feature = "emulator-inproc", feature = "emulator-rpc"))]
             EmulatorBackendError::Revert(mes, hex) => RomeEvmError::EmulationRevert(mes, hex),
-            other => RomeEvmError::EmulationError(other.to_string()),
+            other => RomeEvmError::EmulationError(rome_solana::redact::redact_urls_in(
+                &other.to_string(),
+            )),
         }
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+    use solana_client::client_error::ClientErrorKind;
+
+    fn leaky() -> ClientError {
+        ClientError::from(ClientErrorKind::Custom(
+            "boom for url (https://x.quiknode.pro/FAKE-KEY1/)".into(),
+        ))
+    }
+
+    /// `?` on a Solana RPC call must not carry the provider URL into the error
+    /// the proxy logs and returns, and the kind must survive.
+    #[test]
+    fn from_client_error_drops_provider_url() {
+        let e: RomeEvmError = leaky().into();
+        let text = format!("{e} {e:?}");
+        assert!(!text.contains("FAKE-KEY1"), "got: {text}");
+        assert!(matches!(
+            e,
+            RomeEvmError::RpcClientError(ref ce) if matches!(*ce.kind, ClientErrorKind::Custom(_))
+        ));
+    }
+
+    #[cfg(feature = "emulator-inproc")]
+    #[test]
+    fn from_emulator_backend_rome_arm_drops_provider_url() {
+        let e: RomeEvmError = crate::emulator_backend::EmulatorBackendError::Rome(
+            RomeProgramError::RpcClientError(leaky()),
+        )
+        .into();
+        let text = format!("{e} {e:?}");
+        assert!(!text.contains("FAKE-KEY1"), "got: {text}");
+        assert!(matches!(
+            e,
+            RomeEvmError::RomeProgramError(RomeProgramError::RpcClientError(_))
+        ));
+    }
+
+    #[test]
+    fn from_emulator_backend_string_arm_drops_provider_url() {
+        let e: RomeEvmError = crate::emulator_backend::EmulatorBackendError::Inproc(
+            "fetch failed for url (https://x.quiknode.pro/FAKE-KEY1/)".into(),
+        )
+        .into();
+        let text = format!("{e} {e:?}");
+        assert!(!text.contains("FAKE-KEY1"), "got: {text}");
+    }
+
+    #[test]
+    fn from_program_error_drops_provider_url() {
+        let e: RomeEvmError = RomeProgramError::RpcClientError(leaky()).into();
+        let text = format!("{e} {e:?}");
+        assert!(!text.contains("FAKE-KEY1"), "got: {text}");
+        assert!(matches!(
+            e,
+            RomeEvmError::RomeProgramError(RomeProgramError::RpcClientError(_))
+        ));
     }
 }

@@ -178,17 +178,7 @@ impl DammV1Pool {
             .ok_or_else(|| "Failed to convert token_b reserve")?
             .div(pow(10, self.tokens[1].decimals as usize));
 
-        if token == PoolToken::TokenA {
-            if token_a_reserve.is_zero() {
-                return Err("Token A reserve is 0".into());
-            }
-            Ok(token_b_reserve.div(token_a_reserve))
-        } else {
-            if token_a_reserve.is_zero() {
-                return Err("Token B reserve is 0".into());
-            }
-            Ok(token_a_reserve.div(token_b_reserve))
-        }
+        price_of_reserves(token, token_a_reserve, token_b_reserve)
     }
 
     pub async fn prepare_swap_ix(
@@ -305,5 +295,65 @@ impl DammV1Pool {
         let protocol_fee = (self.pool_state.fees.protocol_trade_fee_numerator as f64)
             / (self.pool_state.fees.protocol_trade_fee_denominator as f64);
         lp_fee * (1.0 + protocol_fee)
+    }
+}
+
+/// Price of `token` in the other token, from the pool's decimal-adjusted reserves. An empty
+/// divisor side is an error, never a division by zero (a panic).
+fn price_of_reserves(
+    token: PoolToken,
+    token_a_reserve: BigDecimal,
+    token_b_reserve: BigDecimal,
+) -> MeteoraResult<BigDecimal> {
+    if token == PoolToken::TokenA {
+        if token_a_reserve.is_zero() {
+            return Err("Token A reserve is 0".into());
+        }
+        Ok(token_b_reserve.div(token_a_reserve))
+    } else {
+        // Either side empty is an error: token B is the divisor here.
+        if token_a_reserve.is_zero() || token_b_reserve.is_zero() {
+            return Err("Token B reserve is 0".into());
+        }
+        Ok(token_a_reserve.div(token_b_reserve))
+    }
+}
+
+#[cfg(test)]
+mod price_of_reserves_tests {
+    use super::*;
+
+    fn d(v: &str) -> BigDecimal {
+        v.parse().unwrap()
+    }
+
+    #[test]
+    fn prices_each_side() {
+        // 100 USDC (A) against 2 SOL (B): one A costs 0.02 B, one B costs 50 A.
+        assert_eq!(
+            price_of_reserves(PoolToken::TokenA, d("100"), d("2")).unwrap(),
+            d("0.02")
+        );
+        assert_eq!(
+            price_of_reserves(PoolToken::TokenB, d("100"), d("2")).unwrap(),
+            d("50")
+        );
+    }
+
+    #[test]
+    fn empty_divisor_side_is_an_error_not_a_panic() {
+        assert!(price_of_reserves(PoolToken::TokenA, d("0"), d("2")).is_err());
+        assert!(price_of_reserves(PoolToken::TokenB, d("100"), d("0")).is_err());
+    }
+
+    #[test]
+    fn other_empty_side_keeps_the_old_results() {
+        // Token A priced with an empty B side is 0; token B priced with an empty A side is an
+        // error.
+        assert_eq!(
+            price_of_reserves(PoolToken::TokenA, d("100"), d("0")).unwrap(),
+            d("0")
+        );
+        assert!(price_of_reserves(PoolToken::TokenB, d("0"), d("2")).is_err());
     }
 }

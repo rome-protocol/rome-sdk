@@ -3,7 +3,7 @@ use {
     crate::{
         emulation_api::{EmulationApi, FlowView},
         error::{ProgramResult, RomeEvmError},
-        Emulation, Resource, RomeEVMClient, util::{heap_usage, next_block_clock},
+        Emulation, Resource, RomeEVMClient, util::{heap_usage, measure_log_collector, next_block_clock},
         tx::cu_pad::CuPad,
     },
     async_trait::async_trait,
@@ -16,7 +16,6 @@ use {
         pubkey::Pubkey, signature::Keypair, account::Account, clock::Clock,
     },
     solana_client::rpc_response::transaction::Instruction,
-    solana_svm_log_collector::LogCollector,
     std::{
         sync::Arc, collections::HashMap,
     },
@@ -56,8 +55,8 @@ pub fn require_sent_estimate(cu: Option<u32>) -> ProgramResult<()> {
     Ok(())
 }
 
-/// Gate `require_sent_estimate` to the known-`Atomic` flow only
-/// (review follow-up). `Unknown` flow legitimately carries `cu = None`
+/// Gate `require_sent_estimate` to the known-`Atomic` flow only.
+/// `Unknown` flow legitimately carries `cu = None`
 /// when Mollusk emulation fails atomically but the tx can still be routed
 /// iterative (`is_atomic` reads `cu == None` as its routing signal) — erroring
 /// there would kill that fallback for a tx that fails atomically on
@@ -82,11 +81,10 @@ pub const HOLDER_PARSE_CU: u32 = 5_000;
 /// FULL RLP inside `Holder::rlp` before dispatch — Solana's keccak256 syscall
 /// bills a base cost (~85 CU) plus a per-byte term (~1 CU per 2 input bytes),
 /// so the variable term scales with `rlp_len`. The bounded SENT pad
-/// ([`SENT_CU_PAD`], ≤10K) does not account for this — it was sized against
+/// ([`SENT_CU_PAD`], 10% capped at 50K) does not account for this — it was sized against
 /// the old flat 50K pad, which happened to absorb it. Without this surcharge
 /// a large tx (e.g. a ~40KB deploy) can under-request CU and hit
-/// `ComputeBudgetExceeded` on-chain on the holder-routed leg (review
-/// follow-up).
+/// `ComputeBudgetExceeded` on-chain on the holder-routed leg.
 pub fn holder_cu_surcharge(rlp_len: usize) -> u32 {
     (rlp_len as u32).div_ceil(2).saturating_add(HOLDER_PARSE_CU)
 }
@@ -130,12 +128,17 @@ pub struct AtomicTx {
     store: HashMap<Pubkey, Account>,
     upgradeable_elf: HashMap<Pubkey, Account>,
     pub ed25519_ix: Option<Instruction>,
+    /// Price in µlamports per CU; the batch carries the flat lamports `ceil(cu x price / 1e6)`.
     pub cu_price: Option<u64>,
+    /// The DoTx instruction as emulated (priority stamped 0), kept so `reprice` can restamp it.
+    unpriced_ix: Option<Instruction>,
     /// Recompose-on-exceed flag. When set, `ix()` sizes the leg at the
     /// NEXT-block clock so a time-gated branch that fired on-chain (blowing the
     /// current-block-sized budget) is priced in. Default false — the primary
     /// compose sizes at the current-block clock (common case lands same-slot).
     retry_next_block: bool,
+    /// `measure_unlimited_log`: the CU/heap measurement keeps the whole program log (off by default).
+    measure_unlimited_log: bool,
 }
 
 impl AtomicTx {
@@ -163,8 +166,17 @@ impl AtomicTx {
             upgradeable_elf,
             ed25519_ix,
             cu_price,
+            unpriced_ix: None,
             retry_next_block: false,
+            measure_unlimited_log: false,
         }
+    }
+
+    /// Measure CU and heap with a log collector that has no byte limit
+    /// (`measure_unlimited_log`; off by default).
+    pub fn with_measure_unlimited_log(mut self, on: bool) -> Self {
+        self.measure_unlimited_log = on;
+        self
     }
 
     /// Size this leg at the NEXT-block clock on `ix()` — set only for the
@@ -187,11 +199,12 @@ impl AtomicTx {
         pad: CuPad,
         extra_heap: u32,
         clock: Option<Clock>,
+        unlimited_log: bool,
     ) -> ProgramResult<(Option<u32>, Option<u32>)> {
         let store = emu.original_accounts();
         let upgradeable_elf = emu.upgradeable_elf_accounts();
         let mollusk = Mollusk::new(store, &upgradeable_elf)?;
-        let logger = LogCollector::new_ref();
+        let logger = measure_log_collector(unlimited_log);
 
         let res = mollusk.execute_with_sysvar_at(ix, Some(logger.clone()), clock)?;
 
@@ -220,7 +233,7 @@ impl AtomicTx {
         emu.extend_upgradeable_elf(self.upgradeable_elf.clone());
 
         if emu.flow() != FlowView::Iterative {
-            let mut ix = TxBuilder::build_ix(&self.program_id, &emu, data);
+            let ix = TxBuilder::build_ix(&self.program_id, &emu, data);
             // Primary sizing uses the current-block clock (`None`): the common
             // case lands in the SAME slot as the emulation (emulate ~10ms <<
             // ~400ms slot), so `timeElapsed == 0` and the oracle branch is
@@ -233,33 +246,60 @@ impl AtomicTx {
             } else {
                 None
             };
-            (self.cu, self.heap) = Self::estimate_cu_heap(&emu, &ix, SENT_CU_PAD, EXTRA_HEAP, clock)?;
+            (self.cu, self.heap) = Self::estimate_cu_heap(
+                &emu, &ix, SENT_CU_PAD, EXTRA_HEAP, clock, self.measure_unlimited_log,
+            )?;
             // Sent tx must always carry an explicit, measured CU limit on the
             // known-Atomic flow — refuse to submit a 1.4M-budget guess when
             // the emulation failed. `Unknown` flow keeps cu=None as
             // the routing signal for the atomic->iterative fallback.
             require_sent_estimate_if_atomic(emu.flow(), self.cu)?;
 
-            // Re-stamp the real priority now that (cu, cu_price) are final —
-            // single-sourced with the v1 config the batch composes below.
-            // DoTx's fee block sits immediately before the trailing
-            // rlp — offset computed from the tail, NOT relative to a bare
-            // fee_block() buffer (`ix.data` also carries the leading
-            // discriminant tag + the rest of the fee block ahead of it).
-            let pri_fee = crate::resources::pri_fee_for(self.cu, self.cu_price)?;
-            let offset = crate::resources::pri_fee_offset_before_rlp(ix.data.len(), self.rlp.len());
-            crate::resources::restamp_pri_fee_at(&mut ix.data, offset, pri_fee);
-
-            self.ix = Some(OwnedAtomicIxBatch::new_composible_owned(
-                ix,
-                self.ed25519_ix.clone(),
-                self.cu,
-                self.heap,
-                self.cu_price,
-            ));
+            self.unpriced_ix = Some(ix.clone());
+            self.ix = Some(self.compose_priced(ix)?);
         }
         self.emulation = Some(emu);
 
+        Ok(())
+    }
+    /// Re-stamp the real priority now that (cu, cu_price) are final — single-sourced
+    /// with the v1 config the batch composes. DoTx's fee block sits immediately
+    /// before the trailing rlp — offset computed from the tail, NOT relative to a bare
+    /// fee_block() buffer (`ix.data` also carries the leading discriminant tag + the
+    /// rest of the fee block ahead of it).
+    fn compose_priced(&self, mut ix: Instruction) -> ProgramResult<OwnedAtomicIxBatch> {
+        let pri_fee = crate::resources::pri_fee_for(self.cu, self.cu_price)?;
+        let offset = crate::resources::pri_fee_offset_before_rlp(ix.data.len(), self.rlp.len());
+        crate::resources::restamp_pri_fee_at(&mut ix.data, offset, pri_fee);
+
+        Ok(OwnedAtomicIxBatch::new_composible_owned(
+            ix,
+            self.ed25519_ix.clone(),
+            self.cu,
+            self.heap,
+            self.cu_price,
+        ))
+    }
+    /// Test seam: the state `ix()` leaves the tx in, from a given emulation and without
+    /// emulating (the DoTx ix is built from the emulation, the batch composed at the tx's price).
+    #[cfg(test)]
+    pub(crate) fn composed_for_test(mut self, emu: Emulation, cu: u32, heap: u32) -> Self {
+        let ix = TxBuilder::build_ix(&self.program_id, &emu, self.tx_data());
+        self.cu = Some(cu);
+        self.heap = Some(heap);
+        self.emulation = Some(emu);
+        self.unpriced_ix = Some(ix.clone());
+        self.ix = Some(self.compose_priced(ix).unwrap());
+        self
+    }
+    /// Price the leg at `cu_price` (µlamports per CU) once the per-account price is
+    /// known: re-runs the restamp and compose of `ix()` — same batch as building fresh
+    /// at that price. No batch to redo on the iterative flow.
+    pub fn reprice(&mut self, cu_price: Option<u64>) -> ProgramResult<()> {
+        self.cu_price = cu_price;
+        if let Some(ix) = self.unpriced_ix.clone() {
+            self.ix = Some(self.compose_priced(ix)?);
+        }
         Ok(())
     }
     pub fn is_atomic_(&self) -> ProgramResult<bool> {
@@ -356,15 +396,32 @@ mod sent_vs_estimate_pad_tests {
     }
 
     // Estimate/eth_call path keeps the FLAT, measured-independent pad so
-    // `estimate >= charge` always holds — this value must stay untightened
-    // (proportional padding is only for the SENT path).
+    // `estimate >= charge` always holds. The flat pad is `EXTRA_CU` (50K) plus
+    // `EXTRA_CU_CALL` (50K) = 100K, never below the SENT pad's 50K cap.
     #[test]
     fn estimate_pad_is_flat_unchanged() {
         let estimate_pad = CuPad::Flat(EXTRA_CU + super::super::atomic_call::EXTRA_CU_CALL);
-        assert_eq!(estimate_pad.apply(83_241), 83_241 + 150_000);
+        assert_eq!(estimate_pad.apply(83_241), 83_241 + 100_000);
         // Measured-independent: a much smaller measured value adds the exact
         // same flat pad, not a scaled-down one.
-        assert_eq!(estimate_pad.apply(5_000), 5_000 + 150_000);
+        assert_eq!(estimate_pad.apply(5_000), 5_000 + 100_000);
+    }
+
+    // The atomic-fit line must sit at the same emulated CU on the estimate and
+    // the send path. `is_atomic` needs an `Emulation`, so this checks the
+    // padded values against `MAX_COMPUTE_UNIT_LIMIT` (the comparison
+    // `is_atomic` makes) using the real pad constants: the estimate fits up to
+    // 1_300_000 emulated CU (1_300_001 does not); the send's pad is bounded at 50K,
+    // so its line is 1_350_000.
+    #[test]
+    fn estimate_atomic_fit_line_is_1_300_000() {
+        let estimate_pad = CuPad::Flat(EXTRA_CU + super::super::atomic_call::EXTRA_CU_CALL);
+        let fits = |pad: CuPad, measured: u32| pad.apply(measured) <= MAX_COMPUTE_UNIT_LIMIT;
+
+        assert!(fits(estimate_pad, 1_300_000));
+        assert!(!fits(estimate_pad, 1_300_001));
+        assert!(fits(SENT_CU_PAD, 1_350_000));
+        assert!(!fits(SENT_CU_PAD, 1_350_001));
     }
 }
 
@@ -383,9 +440,9 @@ mod require_sent_estimate_tests {
     }
 }
 
-// FIX 2 (review follow-up): require_sent_estimate must gate on FlowView::Atomic
-// only. Pre-fix, `ix()` called `require_sent_estimate(self.cu)` for ANY
-// non-Iterative flow (including Unknown) — killing the Mollusk-fail ->
+// require_sent_estimate must gate on FlowView::Atomic only. Calling
+// `require_sent_estimate(self.cu)` for ANY non-Iterative flow (including
+// Unknown) would kill the Mollusk-fail ->
 // iterative fallback for a tx that fails atomically (heap/CU/trace-length)
 // but would succeed per-leg iteratively.
 #[cfg(test)]
@@ -405,7 +462,7 @@ mod require_sent_estimate_flow_gate_tests {
         assert!(require_sent_estimate_if_atomic(FlowView::Atomic, Some(91_566)).is_ok());
     }
 
-    // THE fix: Unknown flow with cu=None must NOT error out of ix() — cu=None
+    // The point of the gate: Unknown flow with cu=None must NOT error out of ix() — cu=None
     // is the routing signal `is_atomic` reads to fall back to iterative.
     #[test]
     fn unknown_flow_with_none_estimate_does_not_error() {
@@ -421,7 +478,7 @@ mod require_sent_estimate_flow_gate_tests {
     }
 }
 
-// FIX 1 (review follow-up): holder-routed legs (`DoTxHolder`/`DoTxHolderIterative`)
+// Holder-routed legs (`DoTxHolder`/`DoTxHolderIterative`)
 // pay an on-chain keccak256(full_rlp) that the inline-shape Mollusk measurement
 // never sees. `holder_cu`/`holder_cu_surcharge` add a deterministic surcharge
 // on top of the bounded SENT_CU_PAD so a large (e.g. ~40KB) holder-routed tx
@@ -435,7 +492,7 @@ mod holder_cu_surcharge_tests {
         assert_eq!(holder_cu_surcharge(0), HOLDER_PARSE_CU);
     }
 
-    // THE fix's core claim: a ~40KB holder-routed leg's surcharge must be at
+    // The core claim: a ~40KB holder-routed leg's surcharge must be at
     // least rlp_len/2 (the unmeasured on-chain keccak cost) on top of the
     // measured CU.
     #[test]
@@ -456,7 +513,7 @@ mod holder_cu_surcharge_tests {
         assert_eq!(holder_cu_surcharge(41), 21 + HOLDER_PARSE_CU);
     }
 
-    // The exact claim requested by the review: a holder-routed leg's total cu
+    // A holder-routed leg's total cu
     // must be >= measured + rlp_len/2.
     #[test]
     fn holder_cu_is_at_least_measured_plus_half_rlp_len() {
@@ -563,5 +620,77 @@ mod trace_lens_tests {
     fn exactly_at_the_limit_stays_atomic() {
         let e = emu(emulator::Flow::Unknown, 60);
         assert!(AtomicTx::is_atomic(&e, OK, OK, 4).unwrap());
+    }
+}
+
+#[cfg(all(test, feature = "emulator-inproc"))]
+mod reprice_tests {
+    use super::*;
+    use crate::{resources::ResourceItem, tx::iterative::heap_frame_request_tests::StubRpc};
+    use rome_solana::batch::priority_lamports;
+    use std::sync::Mutex;
+
+    const CU: u32 = 133_241;
+
+    /// An `AtomicTx` in the state `ix()` leaves it in, without emulating: the unpriced DoTx
+    /// ix is kept and the batch is composed at `price` (µlamports per CU).
+    fn composed_at(price: Option<u64>, payer: &Arc<Keypair>) -> AtomicTx {
+        let resource = Resource {
+            item: ResourceItem { payer_keypair: payer.clone(), holder: 0, fee_recipient: None },
+            collector: Arc::new(Mutex::new(Vec::<ResourceItem>::new())),
+        };
+        let mut tx = AtomicTx::new(
+            Pubkey::new_from_array([7; 32]),
+            b"signed-rlp".to_vec(),
+            Arc::new(resource),
+            Arc::new(StubRpc),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            price,
+        );
+        tx.cu = Some(CU);
+        tx.heap = Some(EXTRA_HEAP);
+        let ix = Instruction {
+            program_id: tx.program_id,
+            accounts: vec![],
+            data: tx.tx_data(),
+        };
+        tx.unpriced_ix = Some(ix.clone());
+        tx.ix = Some(tx.compose_priced(ix).unwrap());
+        tx
+    }
+
+    fn wire(tx: &AtomicTx) -> Vec<u8> {
+        let payer = tx.resource.payer_key();
+        bincode::serialize(&tx.ix.as_ref().unwrap().compose_v1_solana_unsigned_tx(&payer).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn reprice_is_byte_identical_to_building_fresh_at_that_price() {
+        let payer = Arc::new(Keypair::new());
+        let mut repriced = composed_at(Some(1), &payer);
+        let before = wire(&repriced);
+        repriced.reprice(Some(50_000)).unwrap();
+        assert_ne!(wire(&repriced), before, "the price is in the bytes");
+        assert_eq!(wire(&repriced), wire(&composed_at(Some(50_000), &payer)));
+    }
+
+    #[test]
+    fn repriced_lamports_follow_the_new_price_not_the_first_emulation() {
+        let payer = Arc::new(Keypair::new());
+        let mut tx = composed_at(Some(1), &payer);
+        let first = tx.ix.as_ref().unwrap().v1_config().unwrap().priority_fee;
+        assert_eq!(first, Some(priority_lamports(CU, 1).unwrap()));
+
+        tx.reprice(Some(50_000)).unwrap();
+        let landed = tx.ix.as_ref().unwrap().v1_config().unwrap().priority_fee;
+        assert_eq!(landed, Some(priority_lamports(CU, 50_000).unwrap()));
+        assert_ne!(landed, first);
+
+        // the charge stamped in the DoTx data (what the user pays) equals the landed lamports
+        let data = &tx.ix.as_ref().unwrap().iter().last().unwrap().data;
+        let (_, stamped, _) = crate::rome_evm::api::split_fee(&data[1..]).unwrap();
+        assert_eq!(Some(stamped), landed);
     }
 }

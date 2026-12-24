@@ -448,7 +448,7 @@ mod v1_compose_tests {
         assert_ne!(tx.signatures[0], Signature::default());
     }
 
-    /// Crate-pin proof (team-lead check, 2026-08-26): the full compose (our
+    /// Crate-pin proof: the full compose (our
     /// direct `solana-message =4.4.1` dep) -> sign (`solana_sdk::transaction::
     /// VersionedTransaction::try_new`, from `solana-transaction 4.1.6`) -> wire
     /// (bincode/serde) path resolves through ONE `solana-message` instance —
@@ -492,7 +492,7 @@ mod v1_compose_tests {
         assert_eq!(from_wire, tx);
     }
 
-    /// B4 spec H / B3a finding: the production RPC client serializes an
+    /// The production RPC client serializes an
     /// outgoing tx via `wincode::serialize` (`solana-rpc-client`'s
     /// `serialize_and_encode`), NOT bincode — the bincode round-trips above
     /// guard serde only. This test pins the actual wire codec: compose +

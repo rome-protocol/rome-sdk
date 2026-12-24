@@ -6,9 +6,8 @@
 //! rather than touching the underlying fields directly, so a single
 //! implementation can serve both features.
 //!
-//! Downstream MIGRATION (phases C2-C5) is what actually retires the
-//! `#[cfg(feature = "emulator-inproc")]` guards on the tx-building call
-//! graph; this file is the foundation. No behavior changes here.
+//! Moving the tx-building call graph onto these accessors is what retires its
+//! `#[cfg(feature = "emulator-inproc")]` guards; this file is the foundation.
 //!
 //! Note on `ItemInput` (see below): the sketch this file was built from also
 //! carried a `solana_sdk::account::Account` field alongside the six
@@ -392,9 +391,8 @@ impl ItemInput {
 // EmulationApi
 // ---------------------------------------------------------------------
 
-/// Unified accessor API over `crate::Emulation`. Downstream tx-building
-/// code (phases C2-C5) migrates its direct field accesses onto these
-/// methods instead.
+/// Unified accessor API over `crate::Emulation`. Tx-building code uses these
+/// methods instead of direct field accesses.
 pub trait EmulationApi {
     fn accounts_len(&self) -> usize;
     fn accounts_iter(&self) -> Box<dyn Iterator<Item = (Pubkey, ItemView<'_>)> + '_>;
@@ -425,7 +423,7 @@ pub trait EmulationApi {
     fn gas(&self) -> u64;
     fn syscalls(&self) -> u64;
 
-    // Mutation — Phase C3+ needs these too. Add now, keep API surface stable.
+    // Mutation, for the tx builders.
     fn insert_account(&mut self, pk: Pubkey, item: ItemInput);
     fn extend_original(&mut self, src: impl IntoIterator<Item = (Pubkey, Account)>);
     fn extend_upgradeable_elf(&mut self, src: impl IntoIterator<Item = (Pubkey, Account)>);

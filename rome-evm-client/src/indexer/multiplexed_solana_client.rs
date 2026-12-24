@@ -1,5 +1,6 @@
 use {
-    crate::indexer::solana_client::LoadedBlocks,
+    crate::indexer::parsers::block_parser::{has_cpi_rome_call, log_cut_at},
+    crate::indexer::solana_client::{FinalizedBlockFetch, LoadedBlocks},
     crate::{
         error::RomeEvmError::Custom,
         indexer::{
@@ -7,7 +8,10 @@ use {
             ProgramResult,
         },
     },
-    rome_solana::solana_rpc_client::SolanaRpcClient,
+    rome_solana::{
+        redact::{redact_url, redact_urls_in},
+        solana_rpc_client::SolanaRpcClient,
+    },
     solana_client::{
         client_error::{ClientError, ClientErrorKind, Result as ClientResult},
         nonblocking::rpc_client::RpcClient,
@@ -19,8 +23,9 @@ use {
     solana_commitment_config::{CommitmentConfig, CommitmentLevel},
     solana_sdk::{clock::Slot, pubkey::Pubkey, signature::Signature},
     solana_transaction_status::{
-        EncodedConfirmedTransactionWithStatusMeta, EncodedTransactionWithStatusMeta,
-        TransactionDetails, UiConfirmedBlock, UiTransactionEncoding,
+        option_serializer::OptionSerializer, EncodedConfirmedTransactionWithStatusMeta,
+        EncodedTransactionWithStatusMeta, TransactionDetails, UiConfirmedBlock,
+        UiTransactionEncoding,
     },
     std::{
         collections::BTreeMap,
@@ -78,29 +83,35 @@ fn process_plex_result<T>(result: ClientResult<T>) -> PlexResult<T> {
                 PlexResult::ForceRetry(format!("SerdeJson error: {:?}", err))
             }
             ClientErrorKind::RpcError(err) => match err {
-                RpcError::RpcResponseError { code, message, .. } => match code {
-                    JSON_RPC_SERVER_ERROR_TRANSACTION_HISTORY_NOT_AVAILABLE => {
-                        panic!("{:?}", message)
-                    }
+                RpcError::RpcResponseError { code, message, .. } => {
+                    // Node messages can embed the endpoint URL (and its key):
+                    // redact once, before the log lines, the panic and the
+                    // PlexResult strings. The code-based branching is unchanged.
+                    let message = redact_urls_in(&message);
+                    match code {
+                        JSON_RPC_SERVER_ERROR_TRANSACTION_HISTORY_NOT_AVAILABLE => {
+                            panic!("{:?}", message)
+                        }
 
-                    JSON_RPC_SERVER_ERROR_SLOT_SKIPPED
-                    | JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED => {
-                        tracing::info!(message);
-                        PlexResult::Ok(None)
-                    }
+                        JSON_RPC_SERVER_ERROR_SLOT_SKIPPED
+                        | JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED => {
+                            tracing::info!(message);
+                            PlexResult::Ok(None)
+                        }
 
-                    JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE => {
-                        PlexResult::NotYetAvailable(message)
-                    }
+                        JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE => {
+                            PlexResult::NotYetAvailable(message)
+                        }
 
-                    JSON_RPC_SERVER_ERROR_NODE_UNHEALTHY
-                    | JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_UNREACHABLE
-                    | JSON_RPC_SERVER_ERROR_BLOCK_STATUS_NOT_AVAILABLE_YET => {
-                        PlexResult::ForceRetry(message)
-                    }
+                        JSON_RPC_SERVER_ERROR_NODE_UNHEALTHY
+                        | JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_UNREACHABLE
+                        | JSON_RPC_SERVER_ERROR_BLOCK_STATUS_NOT_AVAILABLE_YET => {
+                            PlexResult::ForceRetry(message)
+                        }
 
-                    _ => PlexResult::MaybeRetry(message),
-                },
+                        _ => PlexResult::MaybeRetry(message),
+                    }
+                }
                 _ => PlexResult::Ok(None),
             },
             err => PlexResult::MaybeRetry(format!("{:?}", err)),
@@ -130,7 +141,11 @@ where
                 PlexResult::NotYetAvailable(err) => err,
             };
 
-            tracing::debug!("Failed to run operation {:?}: {:?}", op_name, err);
+            tracing::debug!(
+                "Failed to run operation {:?}: {}",
+                op_name,
+                redact_urls_in(&format!("{err:?}"))
+            );
 
             if retries_remaining > 0 {
                 retries_remaining -= 1;
@@ -143,8 +158,9 @@ where
                 continue;
             } else {
                 break Err(Custom(format!(
-                    "Retries exhausted to execute request {:?}: {:?}",
-                    op_name, err
+                    "Retries exhausted to execute request {:?}: {}",
+                    op_name,
+                    redact_urls_in(&format!("{err:?}"))
                 )));
             }
         }
@@ -153,6 +169,57 @@ where
             "No providers to execute request {:?}",
             op_name
         )))
+    }
+}
+
+/// `get_block_with_config` for the strict recheck (`finalize_after_recheck`), see
+/// `SolanaClient::get_finalized_block_strict`. A slot counts as skipped only when every provider
+/// answers -32007 or -32009 (a provider that is down, behind or past its ledger makes the answer
+/// "retry"); anything that is not an RPC response, and every other code, is retried and then
+/// returned as an error. Never an `Ok(None)`.
+async fn get_finalized_block_strict(
+    providers: &Vec<Arc<dyn SolanaRpcClient>>,
+    slot: Slot,
+    config: RpcBlockConfig,
+    num_retries: usize,
+    retry_delay: Duration,
+) -> ProgramResult<FinalizedBlockFetch> {
+    if providers.is_empty() {
+        return Err(Custom(format!(
+            "No providers to execute request \"get_finalized_block_strict\" for slot {slot}"
+        )));
+    }
+
+    let mut retries_remaining = num_retries;
+    loop {
+        let mut all_skipped = true;
+        let mut last_err = String::new();
+        for provider in providers {
+            match provider.get_block_with_config(slot, config).await {
+                Ok(block) => return Ok(FinalizedBlockFetch::Block(block)),
+                Err(err) => match err.kind() {
+                    ClientErrorKind::RpcError(RpcError::RpcResponseError { code, .. })
+                        if *code == JSON_RPC_SERVER_ERROR_SLOT_SKIPPED
+                            || *code == JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED => {}
+                    kind => {
+                        all_skipped = false;
+                        last_err = redact_urls_in(&format!("{kind:?}"));
+                    }
+                },
+            }
+        }
+        if all_skipped {
+            return Ok(FinalizedBlockFetch::Skipped);
+        }
+
+        tracing::debug!("Failed to run operation get_finalized_block_strict: {last_err:?}");
+        if retries_remaining == 0 {
+            return Err(Custom(format!(
+                "Retries exhausted to execute request get_finalized_block_strict for slot {slot}: {last_err}"
+            )));
+        }
+        retries_remaining -= 1;
+        tokio::time::sleep(retry_delay).await;
     }
 }
 
@@ -187,7 +254,57 @@ pub(crate) fn indexer_tx_config(commitment: CommitmentLevel) -> RpcTransactionCo
     }
 }
 
-#[tracing::instrument(skip(providers))]
+/// Does the runtime's `Log truncated` marker appear in the log of this fetched transaction?
+fn tx_log_is_cut(tx: &EncodedConfirmedTransactionWithStatusMeta) -> bool {
+    tx.transaction.meta.as_ref().is_some_and(|meta| {
+        matches!(&meta.log_messages, OptionSerializer::Some(logs) if log_cut_at(logs).is_some())
+    })
+}
+
+/// `refetch_truncated_logs`: a transaction that is going to be stored with a cut log is
+/// fetched once more from the primary providers (`refetch_primary`, tried in order, one
+/// attempt each; `None` = the setting is off, nothing is fetched). A node's log limit is its
+/// own, so a primary provider may hold the whole log; the new copy replaces the old one only
+/// when its log is not cut. A failed or still cut refetch keeps the transaction as loaded: the
+/// block parser's `reject_truncated_logs` then refuses to index it.
+async fn refetch_if_log_cut(
+    tx: EncodedConfirmedTransactionWithStatusMeta,
+    signature: Signature,
+    commitment: CommitmentLevel,
+    refetch_primary: Option<&Vec<Arc<dyn SolanaRpcClient>>>,
+) -> EncodedConfirmedTransactionWithStatusMeta {
+    let Some(primary) = refetch_primary.filter(|primary| !primary.is_empty()) else {
+        return tx;
+    };
+    if !tx_log_is_cut(&tx) {
+        return tx;
+    }
+    let config = indexer_tx_config(commitment);
+    match plex(primary, |client| async move {
+        client.get_transaction_with_config(&signature, config).await
+    })
+    .await
+    {
+        Ok(fresh) if !tx_log_is_cut(&fresh) => {
+            tracing::info!(%signature, "the log of a transaction was cut (`Log truncated`); a primary provider has it whole, stored that copy");
+            fresh
+        }
+        Ok(_) => {
+            tracing::warn!(%signature, "the log of a transaction was cut (`Log truncated`) and the primary providers' copy is cut too");
+            tx
+        }
+        Err(err) => {
+            tracing::warn!(
+                %signature,
+                "the log of a transaction was cut (`Log truncated`); fetching it again from the primary providers failed: {}",
+                redact_urls_in(&format!("{err:?}"))
+            );
+            tx
+        }
+    }
+}
+
+#[tracing::instrument(skip(providers, refetch_primary))]
 async fn load_transaction(
     providers: &Vec<Arc<dyn SolanaRpcClient>>,
     program_id: &Pubkey,
@@ -195,6 +312,8 @@ async fn load_transaction(
     commitment: CommitmentLevel,
     tx_retries: usize,
     retry_delay: Duration,
+    keep_cpi_rome_calls: bool,
+    refetch_primary: Option<&Vec<Arc<dyn SolanaRpcClient>>>,
 ) -> ProgramResult<Option<EncodedConfirmedTransactionWithStatusMeta>> {
     if let Some(tx) = get_transaction_with_config(
         providers,
@@ -207,10 +326,23 @@ async fn load_transaction(
     {
         if let Some(vt) = tx.transaction.transaction.decode() {
             let accounts = vt.message.static_account_keys();
-            for instruction in vt.message.instructions() {
+            let instructions = vt.message.instructions();
+            for instruction in instructions {
                 if accounts[instruction.program_id_index as usize] == *program_id {
-                    return Ok(Some(tx));
+                    return Ok(Some(refetch_if_log_cut(tx, signature, commitment, refetch_primary).await));
                 }
+            }
+            // `index_cpi_rome_calls`: a tx whose only way to the Rome program is a CPI
+            // (no top-level Rome instruction) is also kept, so the parser sees it.
+            // `getSignaturesForAddress(Rome)` already returned it and this fetch is
+            // already made, so keeping it adds no RPC call; with the setting off it is
+            // dropped as before, which keeps the stored blocks byte-identical.
+            if keep_cpi_rome_calls
+                && tx.transaction.meta.as_ref().is_some_and(|meta| {
+                    meta.err.is_none() && has_cpi_rome_call(instructions, accounts, meta, program_id)
+                })
+            {
+                return Ok(Some(refetch_if_log_cut(tx, signature, commitment, refetch_primary).await));
             }
         }
     }
@@ -225,6 +357,8 @@ async fn load_transactions(
     signatures: Vec<Signature>,
     tx_retries: usize,
     retry_delay: Duration,
+    keep_cpi_rome_calls: bool,
+    refetch_primary: Option<&Vec<Arc<dyn SolanaRpcClient>>>,
 ) -> ProgramResult<Option<Vec<EncodedTransactionWithStatusMeta>>> {
     let futures = signatures.into_iter().map(|signature| {
         load_transaction(
@@ -234,6 +368,8 @@ async fn load_transactions(
             commitment,
             tx_retries,
             retry_delay,
+            keep_cpi_rome_calls,
+            refetch_primary,
         )
     });
 
@@ -290,6 +426,8 @@ async fn load_block_transactions(
     commitment: CommitmentLevel,
     tx_retries: usize,
     retry_delay: Duration,
+    keep_cpi_rome_calls: bool,
+    refetch_primary: Option<&Vec<Arc<dyn SolanaRpcClient>>>,
 ) -> ProgramResult<UiConfirmedBlock> {
     let before = block
         .signatures
@@ -339,6 +477,8 @@ async fn load_block_transactions(
             tx_signatures,
             tx_retries,
             retry_delay,
+            keep_cpi_rome_calls,
+            refetch_primary,
         )
         .await?;
     }
@@ -384,15 +524,20 @@ where
             PlexResult::ForceRetry(err) => err,
         };
 
-        tracing::debug!("Failed to run operation {:?}: {:?}", op_name, err);
+        tracing::debug!(
+            "Failed to run operation {:?}: {}",
+            op_name,
+            redact_urls_in(&format!("{err:?}"))
+        );
 
         if retries_remaining > 0 {
             retries_remaining -= 1;
             tokio::time::sleep(retry_delay).await;
         } else {
             break Err(Custom(format!(
-                "Retries exhausted to execute request {:?}: {:?}",
-                op_name, err
+                "Retries exhausted to execute request {:?}: {}",
+                op_name,
+                redact_urls_in(&format!("{err:?}"))
             )));
         }
     }
@@ -407,6 +552,8 @@ async fn load_block_head(
     block_retries: usize,
     tx_retries: usize,
     retry_int: Duration,
+    keep_cpi_rome_calls: bool,
+    refetch_primary: Option<&Vec<Arc<dyn SolanaRpcClient>>>,
 ) -> ProgramResult<HeadFetch<Arc<UiConfirmedBlock>>> {
     let config = indexer_block_config(Some(TransactionDetails::Signatures), commitment);
     match plex_head(
@@ -428,6 +575,8 @@ async fn load_block_head(
                 commitment,
                 tx_retries,
                 retry_int,
+                keep_cpi_rome_calls,
+                refetch_primary,
             )
             .await?,
         )))),
@@ -446,6 +595,8 @@ async fn load_blocks_with(
     block_retries: usize,
     tx_retries: usize,
     retry_int: Duration,
+    keep_cpi_rome_calls: bool,
+    refetch_primary: Option<&Vec<Arc<dyn SolanaRpcClient>>>,
 ) -> ProgramResult<LoadedBlocks> {
     debug_assert!(slots.windows(2).all(|w| w[0] < w[1]));
 
@@ -458,6 +609,8 @@ async fn load_blocks_with(
             block_retries,
             tx_retries,
             retry_int,
+            keep_cpi_rome_calls,
+            refetch_primary,
         )
     });
 
@@ -488,7 +641,11 @@ async fn load_blocks_with(
             }
             Ok(HeadFetch::Ready(None)) => {}
             Err(err) => {
-                tracing::info!("Failed to load block on slot {:?}: {:?}", slot, err);
+                tracing::info!(
+                    "Failed to load block on slot {:?}: {}",
+                    slot,
+                    redact_urls_in(&format!("{err:?}"))
+                );
                 failed.push(*slot);
             }
         }
@@ -553,6 +710,8 @@ async fn load_block(
     block_retries: usize,
     tx_retries: usize,
     retry_int: Duration,
+    keep_cpi_rome_calls: bool,
+    refetch_primary: Option<&Vec<Arc<dyn SolanaRpcClient>>>,
 ) -> ProgramResult<Option<Arc<UiConfirmedBlock>>> {
     Ok(
         if let Some(block) = get_block_with_config(
@@ -572,6 +731,8 @@ async fn load_block(
                     commitment,
                     tx_retries,
                     retry_int,
+                    keep_cpi_rome_calls,
+                    refetch_primary,
                 )
                 .await?,
             ))
@@ -672,45 +833,6 @@ impl From<Arc<dyn SolanaRpcClient>> for SolanaProvider {
     fn from(value: Arc<dyn SolanaRpcClient>) -> Self {
         Self::new_with_client(value)
     }
-}
-
-/// Strip query string and userinfo from a single URL so provider API keys
-/// don't end up in logs. Falls back to the input on parse failure.
-fn redact_url(raw: &str) -> String {
-    match url::Url::parse(raw) {
-        Ok(mut u) => {
-            u.set_query(None);
-            // url::Url returns Err(()) when the scheme cannot carry userinfo;
-            // there's nothing to scrub in that case, so ignore.
-            let _ = u.set_username("");
-            let _ = u.set_password(None);
-            u.to_string()
-        }
-        Err(_) => raw.to_string(),
-    }
-}
-
-/// Redact URLs embedded inside a free-form string (typically a formatted
-/// `reqwest::Error`, whose `Display` impl interpolates the failing URL).
-fn redact_urls_in(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(start) = rest.find("http") {
-        out.push_str(&rest[..start]);
-        let tail = &rest[start..];
-        if !(tail.starts_with("http://") || tail.starts_with("https://")) {
-            out.push_str(&tail[..1]);
-            rest = &tail[1..];
-            continue;
-        }
-        let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '<' | '>'))
-            .unwrap_or(tail.len());
-        out.push_str(&redact_url(&tail[..end]));
-        rest = &tail[end..];
-    }
-    out.push_str(rest);
-    out
 }
 
 #[cfg(test)]
@@ -836,73 +958,85 @@ mod block_config_tests {
 }
 
 #[cfg(test)]
-mod redact_tests {
+mod plex_redact_tests {
     use super::*;
+    use solana_client::rpc_request::RpcResponseErrorData;
 
+    fn rpc_err(code: i64, message: &str) -> ClientResult<()> {
+        Err(ClientError::from(ClientErrorKind::RpcError(
+            RpcError::RpcResponseError {
+                code,
+                message: message.to_string(),
+                data: RpcResponseErrorData::Empty,
+            },
+        )))
+    }
+
+    /// A node message that embeds the endpoint URL keeps its error-code class
+    /// but loses the token.
     #[test]
-    fn redact_url_drops_query() {
-        let s = "https://devnet.helius-rpc.com/?api-key=00000000-0000-0000-0000-000000000000";
-        let r = redact_url(s);
-        assert!(!r.contains("api-key"));
-        assert!(!r.contains("00000000-0000"));
-        assert!(r.starts_with("https://devnet.helius-rpc.com/"));
+    fn rpc_response_message_is_redacted_and_class_unchanged() {
+        let msg = "upstream https://x.quiknode.pro/FAKE-KEY1/ unhealthy";
+        match process_plex_result(rpc_err(JSON_RPC_SERVER_ERROR_NODE_UNHEALTHY, msg)) {
+            PlexResult::ForceRetry(m) => assert!(!m.contains("FAKE-KEY1"), "got: {m}"),
+            _ => panic!("class changed"),
+        }
+        match process_plex_result(rpc_err(JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE, msg)) {
+            PlexResult::NotYetAvailable(m) => assert!(!m.contains("FAKE-KEY1"), "got: {m}"),
+            _ => panic!("class changed"),
+        }
+        match process_plex_result(rpc_err(-32099, msg)) {
+            PlexResult::MaybeRetry(m) => assert!(!m.contains("FAKE-KEY1"), "got: {m}"),
+            _ => panic!("class changed"),
+        }
+        assert!(matches!(
+            process_plex_result(rpc_err(JSON_RPC_SERVER_ERROR_SLOT_SKIPPED, msg)),
+            PlexResult::Ok(None)
+        ));
     }
 
     #[test]
-    fn redact_url_drops_userinfo() {
-        let r = redact_url("https://user:secret@example.com/path");
-        assert!(!r.contains("secret"));
-        assert!(!r.contains("user:"));
-        assert!(r.contains("example.com/path"));
-    }
-
-    #[test]
-    fn redact_url_passthrough_on_parse_failure() {
-        // Not a parseable URL — return as-is rather than dropping context.
-        assert_eq!(redact_url("not a url"), "not a url");
-    }
-
-    #[test]
-    fn redact_url_preserves_path() {
-        let r = redact_url("https://api.example.com/v1/foo?token=abc");
-        assert_eq!(r, "https://api.example.com/v1/foo");
-    }
-
-    #[test]
-    fn redact_urls_in_strips_embedded_urls() {
-        // Mirrors a real reqwest::Error display from a 429 against Helius.
-        let msg = "HTTP status client error (429 Too Many Requests) for url \
-                   (https://devnet.helius-rpc.com/?api-key=00000000-0000-0000-0000-000000000000)";
-        let r = redact_urls_in(msg);
-        assert!(!r.contains("api-key"), "got: {r}");
-        assert!(!r.contains("00000000-0000"), "got: {r}");
-        assert!(r.contains("Too Many Requests"));
-        assert!(r.contains("https://devnet.helius-rpc.com/"));
-    }
-
-    #[test]
-    fn redact_urls_in_handles_multiple_urls() {
-        let msg = "primary https://a.com/?k=1 failed, falling back to https://b.com/?k=2";
-        let r = redact_urls_in(msg);
-        assert!(!r.contains("k=1"));
-        assert!(!r.contains("k=2"));
-        assert!(r.contains("https://a.com/"));
-        assert!(r.contains("https://b.com/"));
-    }
-
-    #[test]
-    fn redact_urls_in_passes_through_when_no_url() {
-        let s = "no url here, just text";
-        assert_eq!(redact_urls_in(s), s);
+    fn history_not_available_panic_text_is_redacted() {
+        let r = std::panic::catch_unwind(|| {
+            process_plex_result(rpc_err(
+                JSON_RPC_SERVER_ERROR_TRANSACTION_HISTORY_NOT_AVAILABLE,
+                "see https://x.quiknode.pro/FAKE-KEY1/",
+            ))
+        });
+        let payload = r.err().expect("must panic");
+        let text = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        assert!(!text.is_empty() && !text.contains("FAKE-KEY1"), "got: {text}");
     }
 }
 
 pub struct MultiplexedSolanaClient {
     pub providers: Vec<SolanaProvider>,
     pub emergency_providers: Vec<SolanaProvider>,
+    /// `index_cpi_rome_calls` (off by default): also keep the transactions whose only
+    /// Rome instruction is a CPI, when loading a block's transactions. See `load_transaction`.
+    pub keep_cpi_rome_calls: bool,
+    /// `refetch_truncated_logs` (off by default): fetch a stored-to-be transaction with a cut
+    /// log again, once, from `providers` (not the emergency ones). See `refetch_if_log_cut`.
+    pub refetch_truncated_logs: bool,
 }
 
 impl MultiplexedSolanaClient {
+    /// The clients `refetch_if_log_cut` asks for a slot: the primary providers that hold it,
+    /// when the setting is on.
+    fn refetch_primary(&self, slot_number: Slot) -> Option<Vec<Arc<dyn SolanaRpcClient>>> {
+        self.refetch_truncated_logs.then(|| {
+            self.providers
+                .iter()
+                .filter(|provider| provider.contains_slot(slot_number))
+                .map(|provider| provider.client.clone())
+                .collect()
+        })
+    }
+
     /// Maximum time `get_providers` will wait for the polling tasks to populate
     /// at least one provider's `first_available_slot`. Hits when a service has
     /// just started and the providers' `getFirstAvailableBlock` probes haven't
@@ -994,6 +1128,17 @@ impl SolanaClient for MultiplexedSolanaClient {
         .await
     }
 
+    async fn get_finalized_block_strict(
+        &self,
+        slot_number: Slot,
+        config: RpcBlockConfig,
+        num_retries: usize,
+        retry_delay: Duration,
+    ) -> ProgramResult<FinalizedBlockFetch> {
+        let providers = self.get_providers(slot_number).await?;
+        get_finalized_block_strict(&providers, slot_number, config, num_retries, retry_delay).await
+    }
+
     async fn get_slot_with_commitment(
         &self,
         commitment_config: CommitmentConfig,
@@ -1018,6 +1163,7 @@ impl SolanaClient for MultiplexedSolanaClient {
         retry_int: Duration,
     ) -> ProgramResult<Option<Arc<UiConfirmedBlock>>> {
         let providers = self.get_providers(slot_number).await?;
+        let refetch_primary = self.refetch_primary(slot_number);
 
         load_block(
             &providers,
@@ -1027,6 +1173,8 @@ impl SolanaClient for MultiplexedSolanaClient {
             block_retries,
             tx_retries,
             retry_int,
+            self.keep_cpi_rome_calls,
+            refetch_primary.as_ref(),
         )
         .await
     }
@@ -1046,7 +1194,19 @@ impl SolanaClient for MultiplexedSolanaClient {
         }
 
         let providers = self.get_providers(*slots.first().unwrap()).await?;
-        load_blocks_with(&providers, slots, commitment, program_id, block_retries, tx_retries, retry_int).await
+        let refetch_primary = self.refetch_primary(*slots.first().unwrap());
+        load_blocks_with(
+            &providers,
+            slots,
+            commitment,
+            program_id,
+            block_retries,
+            tx_retries,
+            retry_int,
+            self.keep_cpi_rome_calls,
+            refetch_primary.as_ref(),
+        )
+        .await
     }
 
     fn start(&self, cancellation_token: CancellationToken) -> JoinHandle<ProgramResult<()>> {
@@ -1074,6 +1234,8 @@ impl From<Arc<dyn SolanaRpcClient>> for MultiplexedSolanaClient {
         Self {
             providers: vec![client.into()],
             emergency_providers: vec![],
+            keep_cpi_rome_calls: false,
+            refetch_truncated_logs: false,
         }
     }
 }
@@ -1117,6 +1279,9 @@ mod head_fetch_tests {
         }
     }
 
+    /// A scripted answer that is an error but not an RPC response (`RpcError::ForUser`).
+    const NOT_AN_RPC_RESPONSE: i64 = i64::MIN;
+
     /// Answers getBlock per slot from a fixed script; every other method is unreachable.
     struct ScriptedRpc {
         answers: Mutex<BTreeMap<Slot, i64>>, // slot -> rpc error code; absent = a block
@@ -1139,6 +1304,10 @@ mod head_fetch_tests {
         async fn get_block_with_config(&self, slot: Slot, _config: RpcBlockConfig) -> ClientResult<UiConfirmedBlock> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.answers.lock().unwrap().get(&slot) {
+                Some(&NOT_AN_RPC_RESPONSE) => Err(ClientError {
+                    request: None,
+                    kind: Box::new(ClientErrorKind::RpcError(RpcError::ForUser("not a response".to_string()))),
+                }),
                 Some(code) => Err(rpc_err(*code)),
                 None => {
                     let mut b = block(slot);
@@ -1199,7 +1368,7 @@ mod head_fetch_tests {
         let (rpc, providers) = providers(&[(12, JSON_RPC_SERVER_ERROR_SLOT_SKIPPED), (14, JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE)]);
         let started = Instant::now();
 
-        let loaded = load_blocks_with(&providers, (10..16).collect(), CommitmentLevel::Confirmed, &Pubkey::new_unique(), 100, 100, Duration::from_secs(5))
+        let loaded = load_blocks_with(&providers, (10..16).collect(), CommitmentLevel::Confirmed, &Pubkey::new_unique(), 100, 100, Duration::from_secs(5), false, None)
             .await
             .unwrap();
 
@@ -1235,7 +1404,7 @@ mod head_fetch_tests {
             &[(15, 13)], // 15's parent is 13: slot 14 was skipped
         );
 
-        let loaded = load_blocks_with(&providers, (10..16).collect(), CommitmentLevel::Confirmed, &Pubkey::new_unique(), 100, 100, Duration::from_secs(5))
+        let loaded = load_blocks_with(&providers, (10..16).collect(), CommitmentLevel::Confirmed, &Pubkey::new_unique(), 100, 100, Duration::from_secs(5), false, None)
             .await
             .unwrap();
 
@@ -1253,7 +1422,7 @@ mod head_fetch_tests {
             &[(15, 14)], // 15's parent IS 14: 14 exists and is late
         );
 
-        let loaded = load_blocks_with(&providers, (10..16).collect(), CommitmentLevel::Confirmed, &Pubkey::new_unique(), 100, 100, Duration::from_secs(5))
+        let loaded = load_blocks_with(&providers, (10..16).collect(), CommitmentLevel::Confirmed, &Pubkey::new_unique(), 100, 100, Duration::from_secs(5), false, None)
             .await
             .unwrap();
 
@@ -1269,11 +1438,491 @@ mod head_fetch_tests {
             &[(15, 12)],
         );
 
-        let loaded = load_blocks_with(&providers, (10..16).collect(), CommitmentLevel::Confirmed, &Pubkey::new_unique(), 100, 100, Duration::from_secs(5))
+        let loaded = load_blocks_with(&providers, (10..16).collect(), CommitmentLevel::Confirmed, &Pubkey::new_unique(), 100, 100, Duration::from_secs(5), false, None)
             .await
             .unwrap();
 
         assert_eq!(loaded.blocks.keys().copied().collect::<Vec<_>>(), vec![10, 11, 12, 15]);
         assert_eq!(loaded.not_yet_available_from, None);
+    }
+
+    // ---- get_finalized_block_strict (finalize_after_recheck) -------------------------------
+
+    fn strict(providers: &Vec<Arc<dyn SolanaRpcClient>>, slot: Slot) -> impl Future<Output = ProgramResult<FinalizedBlockFetch>> + '_ {
+        get_finalized_block_strict(providers, slot, indexer_block_config(None, CommitmentLevel::Finalized), 2, Duration::from_millis(0))
+    }
+
+    /// Every provider says skipped (-32007 / -32009): the slot is `Skipped`, with no retry.
+    #[tokio::test]
+    async fn strict_fetch_reports_a_slot_every_provider_skipped() {
+        for code in [JSON_RPC_SERVER_ERROR_SLOT_SKIPPED, JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED] {
+            let (rpc, providers) = providers(&[(7, code)]);
+            assert!(matches!(strict(&providers, 7).await, Ok(FinalizedBlockFetch::Skipped)));
+            assert_eq!(rpc.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// An error that is not an RPC response is an error the caller retries, after retries are
+    /// used up an `Err`: never skipped, never unchanged. The generic path maps the same error to
+    /// `Ok(None)` (which the off path treats as unchanged).
+    #[tokio::test]
+    async fn strict_fetch_keeps_a_non_response_error_retriable() {
+        let (rpc, providers) = providers(&[(7, NOT_AN_RPC_RESPONSE)]);
+        assert!(matches!(
+            process_plex_result::<()>(Err(ClientError {
+                request: None,
+                kind: Box::new(ClientErrorKind::RpcError(RpcError::ForUser("x".to_string()))),
+            })),
+            PlexResult::Ok(None)
+        ));
+
+        assert!(strict(&providers, 7).await.is_err());
+        assert_eq!(rpc.calls.load(Ordering::SeqCst), 3, "the first attempt and two retries");
+    }
+
+    /// Other codes (node unhealthy, block not available, ...) are errors too, not skips.
+    #[tokio::test]
+    async fn strict_fetch_treats_other_rpc_codes_as_failures() {
+        for code in [JSON_RPC_SERVER_ERROR_NODE_UNHEALTHY, JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE, -32602] {
+            let (_rpc, providers) = providers(&[(7, code)]);
+            assert!(strict(&providers, 7).await.is_err(), "code {code}");
+        }
+    }
+
+    /// One provider says skipped, another is down: not skipped (the down one may have the
+    /// block). One says skipped, another has the block: the block.
+    #[tokio::test]
+    async fn strict_fetch_needs_every_provider_to_agree_on_a_skip() {
+        let (_a, mut mixed) = providers(&[(7, JSON_RPC_SERVER_ERROR_SLOT_SKIPPED)]);
+        let (_b, down) = providers(&[(7, JSON_RPC_SERVER_ERROR_NODE_UNHEALTHY)]);
+        mixed.extend(down);
+        assert!(strict(&mixed, 7).await.is_err());
+
+        let (_a, mut skipped_then_block) = providers(&[(7, JSON_RPC_SERVER_ERROR_SLOT_SKIPPED)]);
+        let (_b, has_block) = providers(&[]);
+        skipped_then_block.extend(has_block);
+        match strict(&skipped_then_block, 7).await {
+            Ok(FinalizedBlockFetch::Block(b)) => assert_eq!(b.blockhash, "hash-7"),
+            other => panic!("expected the block, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod cpi_keep_tests {
+    //! `index_cpi_rome_calls` at the loader: the transactions a block keeps. A tx whose only
+    //! route to the Rome program is a CPI is fetched by `getTransaction` like every other tx
+    //! of `getSignaturesForAddress(Rome)`; whether it is kept is what these tests pin.
+    use {
+        super::*,
+        solana_client::{rpc_config::RpcSendTransactionConfig, rpc_response::RpcResult},
+        solana_sdk::{
+            account::Account,
+            hash::Hash,
+            message::compiled_instruction::CompiledInstruction,
+            transaction::VersionedTransaction,
+        },
+        solana_transaction_status::{
+            option_serializer::OptionSerializer, EncodedTransaction, TransactionBinaryEncoding,
+            TransactionStatus, UiCompiledInstruction, UiInnerInstructions, UiInstruction,
+            UiTransactionStatusMeta,
+        },
+        std::{collections::HashMap, sync::Mutex},
+    };
+
+    /// Answers getTransaction from a fixed map; every other method is unreachable. `calls`
+    /// counts the getTransaction calls per signature.
+    #[derive(Default)]
+    struct TxRpc {
+        txs: Mutex<HashMap<Signature, EncodedConfirmedTransactionWithStatusMeta>>,
+        calls: Mutex<HashMap<Signature, usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SolanaRpcClient for TxRpc {
+        #[cfg(feature = "emulator-inproc")]
+        fn get_account_storage(&self) -> Arc<dyn crate::AccountStorage> { unreachable!() }
+        async fn get_latest_blockhash(&self) -> ClientResult<Hash> { unreachable!() }
+        async fn get_slot(&self) -> ClientResult<Slot> { unreachable!() }
+        async fn send_and_confirm_transaction(&self, _tx: &VersionedTransaction) -> ClientResult<Signature> { unreachable!() }
+        async fn send_and_confirm_transaction_with_spinner_and_config(
+            &self, _tx: &VersionedTransaction, _commitment: CommitmentConfig, _config: RpcSendTransactionConfig,
+        ) -> ClientResult<Signature> { unreachable!() }
+        fn commitment(&self) -> CommitmentConfig { CommitmentConfig::confirmed() }
+        async fn get_first_available_block(&self) -> ClientResult<Slot> { Ok(0) }
+        async fn get_block_with_config(&self, _slot: Slot, _config: RpcBlockConfig) -> ClientResult<UiConfirmedBlock> { unreachable!() }
+        async fn get_signatures_for_address_with_config(
+            &self, _address: &Pubkey, _config: GetConfirmedSignaturesForAddress2Config,
+        ) -> ClientResult<Vec<RpcConfirmedTransactionStatusWithSignature>> { unreachable!() }
+        async fn get_transaction_with_config(
+            &self, signature: &Signature, _config: RpcTransactionConfig,
+        ) -> ClientResult<EncodedConfirmedTransactionWithStatusMeta> {
+            *self.calls.lock().unwrap().entry(*signature).or_default() += 1;
+            Ok(self.txs.lock().unwrap().get(signature).cloned().expect("scripted signature"))
+        }
+        fn url(&self) -> String { "scripted".to_string() }
+        async fn get_slot_with_commitment(&self, _commitment_config: CommitmentConfig) -> ClientResult<Slot> { unreachable!() }
+        async fn get_minimum_balance_for_rent_exemption(&self, _data_len: usize) -> ClientResult<u64> { unreachable!() }
+        async fn get_account_with_commitment(&self, _pubkey: &Pubkey, _commitment_config: CommitmentConfig) -> RpcResult<Option<Account>> { unreachable!() }
+        async fn get_account_data(&self, _pubkey: &Pubkey) -> ClientResult<Vec<u8>> { unreachable!() }
+        async fn get_signature_statuses(&self, _sigs: &[Signature]) -> ClientResult<Vec<Option<TransactionStatus>>> { unreachable!() }
+        async fn send_transaction(&self, _tx: &VersionedTransaction) -> ClientResult<Signature> { unreachable!() }
+    }
+
+    // Account indices of the txs below: payer, a caller program, the Rome program, another program.
+    const CALLER: u8 = 1;
+    const ROME: u8 = 2;
+    const OTHER: u8 = 3;
+
+    fn compiled(program_id_index: u8) -> CompiledInstruction {
+        CompiledInstruction { program_id_index, accounts: vec![], data: vec![0] }
+    }
+
+    fn inner_call(program_id_index: u8) -> UiInstruction {
+        UiInstruction::Compiled(UiCompiledInstruction {
+            program_id_index,
+            accounts: vec![],
+            data: bs58::encode([0u8]).into_string(),
+            stack_height: Some(2),
+        })
+    }
+
+    /// The error a failed tx carries, in the form the RPC meta has it.
+    fn failure<T: serde::de::DeserializeOwned>() -> T {
+        serde_json::from_str("\"AccountNotFound\"").expect("a transaction error")
+    }
+
+    /// A legacy tx with `instructions`, and `inner` instructions under top-level instruction 0.
+    fn tx(
+        sig: u8,
+        program: &Pubkey,
+        instructions: Vec<CompiledInstruction>,
+        inner: Vec<UiInstruction>,
+        failed: bool,
+    ) -> (Signature, EncodedConfirmedTransactionWithStatusMeta) {
+        tx_with(sig, vec![Pubkey::new_unique(), Pubkey::new_unique(), *program, Pubkey::new_unique()], None, instructions, inner, failed)
+    }
+
+    /// `tx` with the static account keys given and, if `loaded_readonly` is `Some`, a v0 tx
+    /// that loads those addresses from a lookup table: they take the indices after the static
+    /// keys.
+    fn tx_with(
+        sig: u8,
+        account_keys: Vec<Pubkey>,
+        loaded_readonly: Option<Vec<Pubkey>>,
+        instructions: Vec<CompiledInstruction>,
+        inner: Vec<UiInstruction>,
+        failed: bool,
+    ) -> (Signature, EncodedConfirmedTransactionWithStatusMeta) {
+        let signature = Signature::from([sig; 64]);
+        let header = solana_sdk::message::MessageHeader {
+            num_required_signatures: 1,
+            num_readonly_signed_accounts: 0,
+            num_readonly_unsigned_accounts: 3,
+        };
+        let message = match &loaded_readonly {
+            None => solana_sdk::message::VersionedMessage::Legacy(solana_sdk::message::Message {
+                header,
+                account_keys,
+                recent_blockhash: Hash::default(),
+                instructions,
+            }),
+            Some(readonly) => solana_sdk::message::VersionedMessage::V0(solana_sdk::message::v0::Message {
+                header,
+                account_keys,
+                recent_blockhash: Hash::default(),
+                instructions,
+                address_table_lookups: vec![solana_sdk::message::v0::MessageAddressTableLookup {
+                    account_key: Pubkey::new_unique(),
+                    writable_indexes: vec![],
+                    readonly_indexes: (0..readonly.len() as u8).collect(),
+                }],
+            }),
+        };
+        let vt = VersionedTransaction {
+            signatures: vec![signature],
+            message,
+        };
+        let meta = UiTransactionStatusMeta {
+            status: if failed { Err(failure()) } else { Ok(()) },
+            err: failed.then(failure),
+            fee: 0,
+            pre_balances: vec![],
+            post_balances: vec![],
+            inner_instructions: OptionSerializer::Some(vec![UiInnerInstructions {
+                index: 0,
+                instructions: inner,
+            }]),
+            log_messages: OptionSerializer::None,
+            pre_token_balances: OptionSerializer::None,
+            post_token_balances: OptionSerializer::None,
+            rewards: OptionSerializer::None,
+            loaded_addresses: match loaded_readonly {
+                Some(readonly) => OptionSerializer::Some(solana_transaction_status::UiLoadedAddresses {
+                    writable: vec![],
+                    readonly: readonly.iter().map(|key| key.to_string()).collect(),
+                }),
+                None => OptionSerializer::None,
+            },
+            return_data: OptionSerializer::None,
+            compute_units_consumed: OptionSerializer::None,
+            cost_units: OptionSerializer::None,
+        };
+        (
+            signature,
+            EncodedConfirmedTransactionWithStatusMeta {
+                slot: 1,
+                transaction: EncodedTransactionWithStatusMeta {
+                    transaction: EncodedTransaction::Binary(
+                        bs58::encode(bincode::serialize(&vt).unwrap()).into_string(),
+                        TransactionBinaryEncoding::Base58,
+                    ),
+                    meta: Some(meta),
+                    version: None,
+                },
+                block_time: None,
+                transaction_index: None,
+            },
+        )
+    }
+
+    /// The signatures `load_transactions` kept, in order.
+    async fn kept(keep_cpi_rome_calls: bool) -> (Vec<Signature>, Signature, Signature) {
+        let program = Pubkey::new_unique();
+        // The Rome program is called only by CPI.
+        let cpi_only = tx(1, &program, vec![compiled(CALLER)], vec![inner_call(ROME)], false);
+        // A top-level Rome instruction.
+        let top_level = tx(2, &program, vec![compiled(ROME)], vec![], false);
+        // A CPI into some other program.
+        let unrelated = tx(3, &program, vec![compiled(CALLER)], vec![inner_call(OTHER)], false);
+        // A CPI-only call in a tx that failed: nothing to index.
+        let failed = tx(4, &program, vec![compiled(CALLER)], vec![inner_call(ROME)], true);
+
+        let order: Vec<Signature> = [&cpi_only, &top_level, &unrelated, &failed]
+            .iter()
+            .map(|(signature, _)| *signature)
+            .collect();
+        let rpc: Arc<dyn SolanaRpcClient> = Arc::new(TxRpc {
+            txs: Mutex::new([cpi_only.clone(), top_level.clone(), unrelated, failed].into_iter().collect()),
+            ..Default::default()
+        });
+        let loaded = load_transactions(
+            &vec![rpc],
+            CommitmentLevel::Confirmed,
+            &program,
+            order,
+            0,
+            Duration::ZERO,
+            keep_cpi_rome_calls,
+            None,
+        )
+        .await
+        .expect("loads");
+        let signatures = loaded
+            .unwrap_or_default()
+            .iter()
+            .map(|tx| tx.transaction.decode().expect("decodes").signatures[0])
+            .collect();
+        (signatures, cpi_only.0, top_level.0)
+    }
+
+    /// With the setting on, a tx that reaches Rome only by CPI is kept next to the top-level
+    /// one, in signature order; an unrelated CPI and a failed tx are not.
+    #[tokio::test]
+    async fn a_cpi_only_tx_is_kept_with_the_setting_on() {
+        let (signatures, cpi_only, top_level) = kept(true).await;
+        assert_eq!(signatures, vec![cpi_only, top_level]);
+    }
+
+    /// With the setting off, it is dropped as before: only the top-level one is stored.
+    #[tokio::test]
+    async fn a_cpi_only_tx_is_dropped_with_the_setting_off() {
+        let (signatures, _, top_level) = kept(false).await;
+        assert_eq!(signatures, vec![top_level]);
+    }
+
+    /// A tx whose Rome program is in a lookup table (the loaded branch of the program test):
+    /// kept with the setting on when a CPI targets the loaded Rome key, dropped with it off,
+    /// and dropped when the loaded key is another program.
+    #[tokio::test]
+    async fn a_cpi_into_a_rome_program_from_a_lookup_table_is_kept_with_the_setting_on() {
+        let program = Pubkey::new_unique();
+        // Static keys: payer, caller, an unrelated key, other. The Rome program (and an
+        // unrelated one) are loaded: indices 4 and 5.
+        let static_keys = || vec![Pubkey::new_unique(), Pubkey::new_unique(), Pubkey::new_unique(), Pubkey::new_unique()];
+        let via_table = tx_with(
+            1,
+            static_keys(),
+            Some(vec![program, Pubkey::new_unique()]),
+            vec![compiled(CALLER)],
+            vec![inner_call(4)],
+            false,
+        );
+        let other_loaded = tx_with(
+            2,
+            static_keys(),
+            Some(vec![program, Pubkey::new_unique()]),
+            vec![compiled(CALLER)],
+            vec![inner_call(5)],
+            false,
+        );
+        let run = |keep: bool| {
+            let order = vec![via_table.0, other_loaded.0];
+            let rpc: Arc<dyn SolanaRpcClient> = Arc::new(TxRpc {
+                txs: Mutex::new([via_table.clone(), other_loaded.clone()].into_iter().collect()),
+                ..Default::default()
+            });
+            async move {
+                load_transactions(
+                    &vec![rpc],
+                    CommitmentLevel::Confirmed,
+                    &program,
+                    order,
+                    0,
+                    Duration::ZERO,
+                    keep,
+                    None,
+                )
+                .await
+                .expect("loads")
+                .unwrap_or_default()
+                .iter()
+                .map(|tx| tx.transaction.decode().expect("decodes").signatures[0])
+                .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(run(true).await, vec![via_table.0]);
+        assert!(run(false).await.is_empty());
+    }
+
+    /// `tx` with a log that has `lines` (and no inner instruction), a top-level Rome call.
+    fn with_log(
+        sig: u8,
+        program: &Pubkey,
+        lines: &[&str],
+    ) -> (Signature, EncodedConfirmedTransactionWithStatusMeta) {
+        let (signature, mut tx) = tx(sig, program, vec![compiled(ROME)], vec![], false);
+        tx.transaction.meta.as_mut().unwrap().log_messages =
+            OptionSerializer::Some(lines.iter().map(|line| line.to_string()).collect());
+        (signature, tx)
+    }
+
+    fn logs_of(tx: &EncodedTransactionWithStatusMeta) -> Vec<String> {
+        match &tx.meta.as_ref().unwrap().log_messages {
+            OptionSerializer::Some(logs) => logs.clone(),
+            _ => vec![],
+        }
+    }
+
+    /// One RPC that answers `txs`, wrapped as a provider list, and the same RPC to read the
+    /// call counts from.
+    fn rpc_of(txs: Vec<(Signature, EncodedConfirmedTransactionWithStatusMeta)>) -> (Arc<TxRpc>, Vec<Arc<dyn SolanaRpcClient>>) {
+        let rpc = Arc::new(TxRpc { txs: Mutex::new(txs.into_iter().collect()), ..Default::default() });
+        let as_client: Arc<dyn SolanaRpcClient> = rpc.clone();
+        (rpc, vec![as_client])
+    }
+
+    async fn load_one(
+        providers: &Vec<Arc<dyn SolanaRpcClient>>,
+        program: &Pubkey,
+        signature: Signature,
+        refetch_primary: Option<&Vec<Arc<dyn SolanaRpcClient>>>,
+    ) -> Vec<EncodedTransactionWithStatusMeta> {
+        load_transactions(providers, CommitmentLevel::Confirmed, program, vec![signature], 0, Duration::ZERO, false, refetch_primary)
+            .await
+            .expect("loads")
+            .unwrap_or_default()
+    }
+
+    /// `refetch_truncated_logs` off (no primary list): a cut transaction is stored as loaded
+    /// and no second call is made.
+    #[tokio::test]
+    async fn a_cut_log_is_not_fetched_again_with_the_setting_off() {
+        let program = Pubkey::new_unique();
+        let cut = with_log(1, &program, &["Program x invoke [1]", "Log truncated", "Program x success"]);
+        let (rpc, providers) = rpc_of(vec![cut.clone()]);
+        let loaded = load_one(&providers, &program, cut.0, None).await;
+        assert_eq!(logs_of(&loaded[0]).len(), 3);
+        assert_eq!(rpc.calls.lock().unwrap()[&cut.0], 1);
+    }
+
+    /// With it on, a cut log is fetched once more from the primary providers; an uncut log
+    /// is not, and neither is a cut one when no primary provider is left to ask.
+    #[tokio::test]
+    async fn a_cut_log_is_fetched_again_once_from_the_primary_providers_with_the_setting_on() {
+        let program = Pubkey::new_unique();
+        let cut = with_log(1, &program, &["Program x invoke [1]", "Log truncated", "Program x success"]);
+        let whole = with_log(1, &program, &["Program x invoke [1]", "Program data: AAAA", "Program x success"]);
+        let (primary_rpc, primary) = rpc_of(vec![whole.clone()]);
+        // The provider the block came from answers with the cut log.
+        let (first_rpc, first) = rpc_of(vec![cut.clone()]);
+
+        let loaded = load_one(&first, &program, cut.0, Some(&primary)).await;
+        assert_eq!(logs_of(&loaded[0]), logs_of(&whole.1.transaction), "the whole copy is stored");
+        assert_eq!(first_rpc.calls.lock().unwrap()[&cut.0], 1);
+        assert_eq!(primary_rpc.calls.lock().unwrap()[&cut.0], 1, "asked once");
+
+        // A log that is not cut: no second call.
+        let (first_rpc, first) = rpc_of(vec![whole.clone()]);
+        let (primary_rpc, primary) = rpc_of(vec![whole.clone()]);
+        let loaded = load_one(&first, &program, whole.0, Some(&primary)).await;
+        assert_eq!(logs_of(&loaded[0]), logs_of(&whole.1.transaction));
+        assert_eq!(first_rpc.calls.lock().unwrap()[&whole.0], 1);
+        assert!(primary_rpc.calls.lock().unwrap().is_empty());
+
+        // No primary provider holds the slot: stored as loaded.
+        let (first_rpc, first) = rpc_of(vec![cut.clone()]);
+        let none: Vec<Arc<dyn SolanaRpcClient>> = vec![];
+        let loaded = load_one(&first, &program, cut.0, Some(&none)).await;
+        assert_eq!(logs_of(&loaded[0]).len(), 3);
+        assert_eq!(first_rpc.calls.lock().unwrap()[&cut.0], 1);
+    }
+
+    /// A primary provider whose copy is cut too leaves the transaction as loaded (the block
+    /// parser then refuses it); one that fails does the same, and the load does not fail.
+    #[tokio::test]
+    async fn a_refetch_that_is_still_cut_or_fails_keeps_the_loaded_transaction() {
+        let program = Pubkey::new_unique();
+        let cut = with_log(1, &program, &["Program x invoke [1]", "Log truncated", "Program x success"]);
+        let (primary_rpc, primary) = rpc_of(vec![cut.clone()]);
+        let (_, first) = rpc_of(vec![cut.clone()]);
+        let loaded = load_one(&first, &program, cut.0, Some(&primary)).await;
+        assert_eq!(logs_of(&loaded[0]).len(), 3);
+        assert_eq!(primary_rpc.calls.lock().unwrap()[&cut.0], 1);
+
+        struct Failing;
+        #[async_trait::async_trait]
+        impl SolanaRpcClient for Failing {
+            #[cfg(feature = "emulator-inproc")]
+            fn get_account_storage(&self) -> Arc<dyn crate::AccountStorage> { unreachable!() }
+            async fn get_latest_blockhash(&self) -> ClientResult<Hash> { unreachable!() }
+            async fn get_slot(&self) -> ClientResult<Slot> { unreachable!() }
+            async fn send_and_confirm_transaction(&self, _tx: &VersionedTransaction) -> ClientResult<Signature> { unreachable!() }
+            async fn send_and_confirm_transaction_with_spinner_and_config(
+                &self, _tx: &VersionedTransaction, _commitment: CommitmentConfig, _config: RpcSendTransactionConfig,
+            ) -> ClientResult<Signature> { unreachable!() }
+            fn commitment(&self) -> CommitmentConfig { CommitmentConfig::confirmed() }
+            async fn get_first_available_block(&self) -> ClientResult<Slot> { Ok(0) }
+            async fn get_block_with_config(&self, _slot: Slot, _config: RpcBlockConfig) -> ClientResult<UiConfirmedBlock> { unreachable!() }
+            async fn get_signatures_for_address_with_config(
+                &self, _address: &Pubkey, _config: GetConfirmedSignaturesForAddress2Config,
+            ) -> ClientResult<Vec<RpcConfirmedTransactionStatusWithSignature>> { unreachable!() }
+            async fn get_transaction_with_config(
+                &self, _signature: &Signature, _config: RpcTransactionConfig,
+            ) -> ClientResult<EncodedConfirmedTransactionWithStatusMeta> {
+                Err(ClientError::from(ClientErrorKind::Custom("node down".to_string())))
+            }
+            fn url(&self) -> String { "failing".to_string() }
+            async fn get_slot_with_commitment(&self, _commitment_config: CommitmentConfig) -> ClientResult<Slot> { unreachable!() }
+            async fn get_minimum_balance_for_rent_exemption(&self, _data_len: usize) -> ClientResult<u64> { unreachable!() }
+            async fn get_account_with_commitment(&self, _pubkey: &Pubkey, _commitment_config: CommitmentConfig) -> RpcResult<Option<Account>> { unreachable!() }
+            async fn get_account_data(&self, _pubkey: &Pubkey) -> ClientResult<Vec<u8>> { unreachable!() }
+            async fn get_signature_statuses(&self, _sigs: &[Signature]) -> ClientResult<Vec<Option<TransactionStatus>>> { unreachable!() }
+            async fn send_transaction(&self, _tx: &VersionedTransaction) -> ClientResult<Signature> { unreachable!() }
+        }
+        let failing: Vec<Arc<dyn SolanaRpcClient>> = vec![Arc::new(Failing)];
+        let (_, first) = rpc_of(vec![cut.clone()]);
+        let loaded = load_one(&first, &program, cut.0, Some(&failing)).await;
+        assert_eq!(logs_of(&loaded[0]).len(), 3);
     }
 }

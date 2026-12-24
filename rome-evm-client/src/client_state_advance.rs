@@ -5,11 +5,15 @@ use {
         instruction::Instruction as RomeInstruction,
         indexer::parsers::unsigned_tx::{decode_unsigned_eip1559, derive_synthetic_sender},
         tx::{
-            build_pack, AllocResource, AtomicTx, DeallocResource, EXTRA_HEAP, Iterable, IterativeTx, OverlayStore,
-            PackLimits, Treasure, TxBuilder, SENT_CU_PAD,
+            pre_ix::{
+                apply_pre_instructions_measured, compose_with_prefix, sized_cu, tx_prefix,
+                PreIxAllowlist, PreIxOutcome, RpcBoundedReader,
+            },
+            build_pack_blocking, contain_panic, AllocResource, AtomicTx, DeallocResource, EXTRA_HEAP, Iterable, IterativeTx, OverlayStore,
+            PackLimits, RetryStorage, Treasure, TxBuilder, SENT_CU_PAD,
         },
         util::{metric_count, metric_err, rlp_to_tx_typed},
-        Emulation, ResourceFactory, ResourceItem, RomeEVMClient,
+        AccountStorage, Emulation, ResourceFactory, ResourceItem, RomeEVMClient,
     },
     ed25519_dalek::ed25519::Signature as EdSignature,
     ethers::{
@@ -26,6 +30,7 @@ use {
     rome_solana::{
         batch::{Context, IxExecStepBatch, OwnedAtomicIxBatch, TxVersion},
         indexers::clock::SolanaClockIndexer,
+        redact::redact_urls_in,
         solana_rpc_client::SolanaRpcClient,
         tower::SolanaTower,
         tracker::Tracker,
@@ -42,6 +47,63 @@ use {
     },
     std::{collections::HashMap, sync::Arc},
 };
+
+/// The `solana_v1_sender_bound_id` setting of the client: when on, with the indexer's slot
+/// `solana_v1_sender_bound_id_slot` known and reached, the id a Solana-wallet send or compose
+/// returns is `solana_v1_tx_id(signing_hash, wallet)`, the id the indexer stores the tx under
+/// from that slot on. Before that it is the signing hash, `keccak256(0x02 || body)`, which is what
+/// the indexer stores until then. Off (the default), or the slot unknown: always the signing hash.
+#[derive(Debug, Default)]
+pub struct SenderBoundId {
+    on: bool,
+    slot: Option<u64>,
+    /// The latest indexed slot only grows, so once it has reached `slot` it stays reached
+    /// and the storage is not asked again.
+    reached: std::sync::atomic::AtomicBool,
+}
+
+impl SenderBoundId {
+    pub fn new(on: bool, slot: Option<u64>) -> Self {
+        Self {
+            on,
+            slot,
+            reached: Default::default(),
+        }
+    }
+
+    /// Is the bound id in force? `latest` is asked only when the setting is on, the slot is
+    /// set and it was not reached before, so the off path does no work at all.
+    pub async fn in_force<F, Fut>(&self, latest: F) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<u64>>,
+    {
+        let (true, Some(from)) = (self.on, self.slot) else {
+            return false;
+        };
+        if self.reached.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        if matches!(latest().await, Some(latest) if latest >= from) {
+            self.reached.store(true, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// The id to return for `signing_hash` and the Ed25519 `wallet` that signed it.
+    pub async fn id<F, Fut>(&self, signing_hash: TxHash, wallet: &Pubkey, latest: F) -> TxHash
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<u64>>,
+    {
+        if self.in_force(latest).await {
+            crate::indexer::parsers::unsigned_tx::solana_v1_tx_id(&signing_hash, wallet)
+        } else {
+            signing_hash
+        }
+    }
+}
 
 /// Internal compose-phase output. Captures the built [`Iterable`] AdvanceTx
 /// plus the auxiliary state ([`send_transaction`] needs for `Tracker`,
@@ -118,6 +180,22 @@ fn ed25519_verifier_ix(
 }
 
 impl RomeEVMClient {
+    /// The EVM tx id of a Solana-wallet external-V1 tx whose signing hash is `signing_hash`
+    /// (`keccak256(0x02 || body)`) and whose Ed25519 wallet is `wallet`: the sender-bound id
+    /// when the client setting `solana_v1_sender_bound_id` is on and in force (see
+    /// `with_solana_v1_sender_bound_id`), else `signing_hash`. The signing hash itself is what
+    /// the wallet signs and what the program checks, and keeps flowing everywhere unchanged.
+    pub async fn external_v1_tx_id(&self, signing_hash: TxHash, wallet: &Pubkey) -> TxHash {
+        self.sender_bound_id
+            .id(signing_hash, wallet, || async {
+                match self.ethereum_block_storage() {
+                    Some(storage) => storage.get_max_slot_produced().await.ok().flatten(),
+                    None => None,
+                }
+            })
+            .await
+    }
+
     /// Compose a wallet-signable V1 plan using the execution flow the RLP
     /// actually supports. Immediate CPI remains atomic; a non-atomic RLP
     /// falls through only when the emulator has classified it as iterative.
@@ -132,7 +210,13 @@ impl RomeEVMClient {
     ) -> ProgramResult<(TxHash, Vec<VersionedTransaction>)> {
         let mut typed_rlp = vec![0x02];
         typed_rlp.extend_from_slice(&rlp);
-        let hash: TxHash = keccak256(&typed_rlp).into();
+        let signing_hash: TxHash = keccak256(&typed_rlp).into();
+        // The id the plan is polled by: the signing hash, or the sender-bound id (setting
+        // `solana_v1_sender_bound_id`). The signing hash is what the verifier instruction carries.
+        let hash = self.external_v1_tx_id(signing_hash, &payer).await;
+        if hash != signing_hash {
+            tracing::info!(?signing_hash, id = ?hash, "external V1 compose: sender-bound id");
+        }
 
         match self.compose_external_atomic_v1(
             rlp.clone(),
@@ -149,6 +233,24 @@ impl RomeEVMClient {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// `compose_external_atomic_v1` and the EVM tx id of the plan (see `external_v1_tx_id`):
+    /// the signing hash, or the sender-bound id when `solana_v1_sender_bound_id` is in force.
+    pub async fn compose_external_atomic_v1_with_id(
+        &self,
+        rlp: Bytes,
+        payer: Pubkey,
+        signature: EdSignature,
+        recent_blockhash: Hash,
+    ) -> ProgramResult<(TxHash, VersionedTransaction)> {
+        let mut typed_rlp = vec![0x02];
+        typed_rlp.extend_from_slice(&rlp);
+        let signing_hash: TxHash = keccak256(&typed_rlp).into();
+        let id = self.external_v1_tx_id(signing_hash, &payer).await;
+        let transaction =
+            self.compose_external_atomic_v1(rlp, payer, signature, recent_blockhash)?;
+        Ok((id, transaction))
     }
 
     /// Compose the generic `DoTx` atomic transaction for a Solana wallet.
@@ -195,6 +297,7 @@ impl RomeEVMClient {
             SENT_CU_PAD,
             EXTRA_HEAP,
             None,
+            self.tx_builder.measure_unlimited_log,
         )?;
         if !AtomicTx::is_atomic(&emulation, cu, heap, 2)? {
             return Err(RomeEvmError::Custom(
@@ -240,6 +343,7 @@ impl RomeEVMClient {
             SENT_CU_PAD,
             EXTRA_HEAP,
             None,
+            self.tx_builder.measure_unlimited_log,
         )?;
         if !AtomicTx::is_atomic(&emulation, cu, heap, 1)? {
             return Err(RomeEvmError::Custom(
@@ -251,6 +355,65 @@ impl RomeEVMClient {
             .map_err(|error| RomeEvmError::Custom(format!(
                 "external deposit V1 compose failed: {error}"
             )))
+    }
+
+    /// [`Self::compose_external_deposit_v1`] with the instructions that run
+    /// before the deposit in the same Solana tx. The deposit is emulated
+    /// over the state after them ([`crate::tx::pre_ix`]) and the returned tx
+    /// carries them: the pre-instructions in order (ComputeBudget ones dropped,
+    /// the v1 tx has its own compute limit), then the deposit. Its compute limit
+    /// is the deposit's padded estimate plus the pre-instructions' Mollusk-measured
+    /// CU padded the same way, at most 1.4M. With no instructions it IS
+    /// `compose_external_deposit_v1` (same function, nothing else runs).
+    pub async fn compose_external_deposit_v1_after(
+        &self,
+        payer: Pubkey,
+        amount: U256,
+        recent_blockhash: Hash,
+        pre_ixs: Vec<Instruction>,
+        allow: PreIxAllowlist,
+    ) -> ProgramResult<VersionedTransaction> {
+        if pre_ixs.is_empty() {
+            return self
+                .compose_external_deposit_v1(payer, amount, recent_blockhash)
+                .await;
+        }
+        // The storage and the one bounded read of the listed data accounts
+        // (`dataSlice`) come from ONE read node (one RPC view for the whole
+        // request); built here, on the runtime, and used on the blocking pool.
+        let (base, reader) = RpcBoundedReader::pinned(self.rpc_client())?;
+        let prefix = tx_prefix(&pre_ixs);
+        // Mollusk runs are CPU-bound: the blocking pool, panics come back as Err.
+        let PreIxOutcome { overlay, cu: pre_cu } = tokio::task::spawn_blocking(move || {
+            apply_pre_instructions_measured(base, &reader, &pre_ixs, &allow)
+        })
+        .await??;
+        let storage: Arc<dyn AccountStorage> = Arc::new(overlay);
+
+        let data = external_deposit_data(self.chain_id(), &payer, amount);
+        let mut emulation =
+            Self::emulate_with_storage(self.program_id(), &data, &payer, storage, None)?;
+        extend_emulation_with_program_cache(
+            &mut emulation,
+            &self.tx_builder.store,
+            &self.tx_builder.upgradeable_elf,
+        );
+        let ix = TxBuilder::build_ix(self.program_id(), &emulation, data);
+        let (cu, heap) = AtomicTx::estimate_cu_heap(
+            &emulation,
+            &ix,
+            SENT_CU_PAD,
+            EXTRA_HEAP,
+            None,
+            self.tx_builder.measure_unlimited_log,
+        )?;
+        let cu = sized_cu(cu, pre_cu)?;
+        if !AtomicTx::is_atomic(&emulation, cu, heap, prefix.len() + 1)? {
+            return Err(RomeEvmError::Custom(
+                "external deposit must compose atomically".to_string(),
+            ));
+        }
+        compose_with_prefix(prefix, ix, cu, heap, &payer, recent_blockhash)
     }
 
     /// Relay a wallet-authorized V1 transaction through a proxy payer. The
@@ -310,7 +473,9 @@ impl RomeEVMClient {
             self.tx_builder.store.clone(),
             self.tx_builder.upgradeable_elf.clone(),
             ed25519_ix,
-        )?;
+        )?
+        .with_consolidate_high_heap(self.tx_builder.consolidate_high_heap)
+        .with_measure_unlimited_log(self.tx_builder.measure_unlimited_log);
         tx.ixs()?;
         let legs = tx
             .ixs
@@ -345,9 +510,19 @@ impl RomeEVMClient {
         // Attempt 1 — current-block sizing (common case; lands same-slot).
         let composed = self.compose_for_send(rlp.clone(), ed25519, false).await?;
         let hash = composed.hash;
+        // What is returned for a Solana-wallet send is its id (the signing hash, or the
+        // sender-bound id with `solana_v1_sender_bound_id` in force); `hash`, the signing hash,
+        // keeps going to the builder, the tracker and the metrics unchanged.
+        let id = match &ed25519 {
+            Some((wallet, _)) => self.external_v1_tx_id(hash, wallet).await,
+            None => hash,
+        };
+        if id != hash {
+            tracing::info!(signing_hash = ?hash, ?id, "external V1 send: sender-bound id");
+        }
 
         match self.send_composed(composed).await {
-            Ok(()) => Ok(hash),
+            Ok(()) => Ok(id),
             // The leg LANDED but blew its CU budget: a boundary-crossing
             // time-gated branch fired one block later than the current-block
             // sizing assumed (see `next_block_clock`). Recompose ONCE at the
@@ -357,14 +532,14 @@ impl RomeEVMClient {
             Err(err) if is_cu_exceeded(&err) => {
                 tracing::warn!(
                     ?hash,
+                    ?id,
                     "atomic leg exceeded CU; recomposing at next-block clock (retry once)"
                 );
                 metric_count("cu_exceeded_recompose");
                 let composed = self.compose_for_send(rlp, ed25519, true).await?;
-                let hash = composed.hash;
                 self.send_composed(composed)
                     .await
-                    .map(|()| hash)
+                    .map(|()| id)
                     .map_err(RomeEvmError::Custom)
             }
             Err(err) => Err(RomeEvmError::Custom(err)),
@@ -415,7 +590,9 @@ impl RomeEVMClient {
                 let err_typed = format!("error_{}", prefix);
                 metric_count("error");
                 metric_count(&err_typed);
-                let s = err.to_string();
+                // The error text goes to the metric, the proxy log and the JSON-RPC caller:
+                // strip provider URLs (API keys ride in the path/query) before any of them.
+                let s = redact_urls_in(&err.to_string());
                 metric_err(s.clone(), hash, prefix);
                 Err(s)
             }
@@ -440,7 +617,10 @@ impl RomeEVMClient {
         if rlps.len() <= 1 {
             let mut out = Vec::with_capacity(rlps.len());
             for rlp in rlps {
-                out.push(self.send_transaction(rlp).await);
+                // Contained: `send_transaction` emulates synchronously
+                // and a program-crate storage `expect` must not unwind the
+                // caller's worker.
+                out.push(contain_panic(self.send_transaction(rlp)).await);
             }
             return out;
         }
@@ -456,7 +636,13 @@ impl RomeEVMClient {
                     // Pack is always unpriced — no per-tx priority stamping
                     // in the coalesced overlay flow.
                     .overlay_emulator(resource.payer_key(), resource.fee_block(0));
-                let overlay = OverlayStore::new(self.rpc_client().get_account_storage());
+                // Bounded retry of transient RPC read errors on the pack
+                // path only; `account_read_retries == 0` leaves the
+                // base storage untouched.
+                let overlay = OverlayStore::new(RetryStorage::wrap(
+                    self.rpc_client().get_account_storage(),
+                    limits.account_read_retries,
+                ));
 
                 // Fit-check BOUND stays the flat 1.4M protocol ceiling — never
                 // right-sized. `SetComputeUnitLimit`'s ix data is a fixed
@@ -484,7 +670,21 @@ impl RomeEVMClient {
                 };
 
                 let txs: Vec<Vec<u8>> = rlps.iter().map(|b| b.to_vec()).collect();
-                let plan = build_pack(&emulator, &overlay, &txs, measure, &limits);
+                // Emulation runs on the blocking pool: the program
+                // crate's storage handler `expect`s on a failed account read
+                // (e.g. RPC 503), and a panic on this tokio worker would kill
+                // the caller's packer task for good. On the blocking pool it
+                // becomes an Err for every tx in the group instead.
+                let plan = match build_pack_blocking(emulator, overlay, txs, measure, limits).await
+                {
+                    Ok(plan) => plan,
+                    Err(msg) => {
+                        return rlps
+                            .iter()
+                            .map(|_| Err(RomeEvmError::Custom(msg.clone())))
+                            .collect();
+                    }
+                };
 
                 if plan.take >= 2 {
                     // Right-size the REQUESTED cu on the composed tx from the
@@ -509,7 +709,8 @@ impl RomeEVMClient {
             if i < take && pack_ok {
                 out.push(Ok(keccak256(rlp.as_ref()).into()));
             } else {
-                out.push(self.send_transaction(rlp).await);
+                // Contained, same as the singleton path above.
+                out.push(contain_panic(self.send_transaction(rlp)).await);
             }
         }
         out
@@ -660,7 +861,7 @@ impl RomeEVMClient {
                         .map_err(|e| {
                             RomeEvmError::Custom(format!(
                                 "bundle dispatch: get_latest_blockhash: {}",
-                                e
+                                redact_urls_in(&e.to_string())
                             ))
                         })?;
 
@@ -679,13 +880,15 @@ impl RomeEVMClient {
                 );
                 let handle = builder.submit().await.map_err(|e| {
                     metric_count("send_raw_transaction.bundle.submit_error");
-                    metric_err(e.to_string(), hash, tx.prefix());
-                    RomeEvmError::Custom(format!("BundleBuilder::submit: {}", e))
+                    let msg = redact_urls_in(&e.to_string());
+                    metric_err(msg.clone(), hash, tx.prefix());
+                    RomeEvmError::Custom(format!("BundleBuilder::submit: {}", msg))
                 })?;
                 let outcome = handle.await_outcome().await.map_err(|e| {
                     metric_count("send_raw_transaction.bundle.await_error");
-                    metric_err(e.to_string(), hash, tx.prefix());
-                    RomeEvmError::Custom(format!("BundleHandle::await_outcome: {}", e))
+                    let msg = redact_urls_in(&e.to_string());
+                    metric_err(msg.clone(), hash, tx.prefix());
+                    RomeEvmError::Custom(format!("BundleHandle::await_outcome: {}", msg))
                 })?;
                 match outcome {
                     BundleOutcome::Landed { .. } => {
@@ -698,7 +901,7 @@ impl RomeEVMClient {
                     }
                     BundleOutcome::Failed { reason } => {
                         metric_count("send_raw_transaction.bundle.failed");
-                        let reason_str = reason.to_string();
+                        let reason_str = redact_urls_in(&reason.to_string());
                         metric_err(reason_str.clone(), hash, tx.prefix());
                         Err(RomeEvmError::Custom(reason_str))
                     }
@@ -893,7 +1096,7 @@ impl RomeEVMClient {
         tower
             .send_and_confirm_tx_iterable(&mut *treasure, None, &TxVersion::V1)
             .await
-            .map_err(|err| RomeEvmError::Custom(err.to_string()))?;
+            .map_err(|err| RomeEvmError::Custom(redact_urls_in(&err.to_string())))?;
 
         Ok(())
     }
@@ -923,7 +1126,7 @@ impl RomeEVMClient {
         tower
             .send_and_confirm_tx_iterable(&mut *tx, None, &TxVersion::V1)
             .await
-            .map_err(|err| RomeEvmError::Custom(err.to_string()))?;
+            .map_err(|err| RomeEvmError::Custom(redact_urls_in(&err.to_string())))?;
 
         Ok(())
     }
@@ -964,7 +1167,7 @@ impl RomeEVMClient {
         tower
             .send_and_confirm_tx_iterable(&mut *tx, None, &TxVersion::V1)
             .await
-            .map_err(|err| RomeEvmError::Custom(err.to_string()))?;
+            .map_err(|err| RomeEvmError::Custom(redact_urls_in(&err.to_string())))?;
 
         Ok(())
     }
@@ -1283,5 +1486,70 @@ mod ed25519_verifier_ix_tests {
         assert!(ed25519_verifier_ix(&hash, &p, &k.sign(b"Sign to continue")).is_err());
         let stranger = SigningKey::from_bytes(&[6u8; 32]);
         assert!(ed25519_verifier_ix(&hash, &p, &stranger.sign(hash.as_bytes())).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sender_bound_id_tests {
+    use {
+        super::*,
+        crate::indexer::parsers::unsigned_tx::solana_v1_tx_id,
+        std::sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    fn vector() -> (TxHash, Pubkey) {
+        (TxHash::from([0x11; 32]), Pubkey::new_from_array([0x22; 32]))
+    }
+
+    /// Ask for the id with `latest` as the indexed slot, counting how often it is asked.
+    async fn id_with(setting: &SenderBoundId, latest: Option<u64>, asked: &AtomicUsize) -> TxHash {
+        let (hash, wallet) = vector();
+        setting
+            .id(hash, &wallet, || async {
+                asked.fetch_add(1, Ordering::Relaxed);
+                latest
+            })
+            .await
+    }
+
+    /// Off is the default: the signing hash, and the indexer's progress is never asked.
+    #[tokio::test]
+    async fn off_returns_the_signing_hash_without_asking_anything() {
+        let (hash, _) = vector();
+        let asked = AtomicUsize::new(0);
+        for setting in [
+            SenderBoundId::default(),
+            SenderBoundId::new(false, Some(100)),
+            // On, but the client does not know the slot: still the old id.
+            SenderBoundId::new(true, None),
+        ] {
+            assert_eq!(id_with(&setting, Some(1_000), &asked).await, hash);
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+    }
+
+    /// On with the slot known: the old id until the latest indexed slot reaches it, the
+    /// bound id from then on (the shared vector), and no more asking once reached.
+    #[tokio::test]
+    async fn on_returns_the_bound_id_only_once_the_slot_is_reached() {
+        let (hash, wallet) = vector();
+        let bound = solana_v1_tx_id(&hash, &wallet);
+        assert_eq!(
+            format!("{bound:x}"),
+            "058941a9f39cf113eb00c09c504e88080690a27d80243508e5c9227a257db3a7"
+        );
+        let setting = SenderBoundId::new(true, Some(100));
+        let asked = AtomicUsize::new(0);
+
+        assert_eq!(id_with(&setting, None, &asked).await, hash, "nothing indexed yet");
+        assert_eq!(id_with(&setting, Some(99), &asked).await, hash, "one slot short");
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+
+        assert_eq!(id_with(&setting, Some(100), &asked).await, bound, "slot reached");
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
+        // Reached stays reached: no further read, whatever the storage would say now.
+        assert_eq!(id_with(&setting, None, &asked).await, bound);
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
+        assert_ne!(bound, hash);
     }
 }

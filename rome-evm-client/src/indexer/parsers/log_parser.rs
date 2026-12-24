@@ -117,7 +117,12 @@ impl LogParser {
         }
     }
 
-    pub fn parse(&mut self, logs: &Vec<String>) -> ProgramResult<()> {
+    pub fn parse(&mut self, logs: &[String]) -> ProgramResult<()> {
+        self.parse_lines(logs)
+    }
+
+    /// `parse` over any sequence of lines: the rules are the same, line by line, in order.
+    pub fn parse_lines<'a>(&mut self, logs: impl IntoIterator<Item = &'a String>) -> ProgramResult<()> {
         for log in logs {
             let mut event_parser = EventParser::default();
             let mut reason_parser = ExitReasonParser::default();

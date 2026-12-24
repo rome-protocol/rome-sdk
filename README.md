@@ -74,8 +74,8 @@ all succeed or all fail together.
 | Crate | Purpose |
 |-------|---------|
 | `rome-sdk` | Main entry point: `Rome`, `RomeConfig`, the `RheaTx` / `RemusTx` / `RomulusTx` transaction types, and an optional Jito bundle send path. Re-exports `rome-evm-client`, `rome-solana`, `rome-utils`, `rome-meteora` and `rome-jito-bundler`. |
-| `rome-evm-client` | EVM-side client: `RomeEVMClient`, transaction builders (atomic, iterative, holder-based, cross-rollup and cross-chain), emulation against the Rome EVM emulator, payer and holder resource management, gas price managers (Pyth, Meteora, fixed), and a rollup block indexer with in-memory and Postgres storage. |
-| `rome-solana` | Solana-side plumbing: `SolanaTower` (RPC submission and confirmation), instruction batching and transaction composition, confirmation strategies, priority fees, payer loading, the slot clock indexer, Geyser consumer and producer, and a submit-side load splitter across several RPC nodes. |
+| `rome-evm-client` | EVM-side client: `RomeEVMClient`, transaction builders (atomic, iterative, holder-based, cross-rollup and cross-chain), emulation against the Rome EVM emulator, payer and holder resource management, gas price managers (Pyth, Meteora, Rome DEX, AtlasBook, fixed), and a rollup block indexer with in-memory and Postgres storage. |
+| `rome-solana` | Solana-side plumbing: `SolanaTower` (RPC submission and confirmation), RPC failover, instruction batching and transaction composition, confirmation strategies, priority fees, payer loading, the slot clock indexer, Geyser consumer and producer, and a submit-side load splitter across several RPC nodes. |
 | `rome-jito-bundler` | Jito Block Engine bundle submission: `BundleBuilder`, `BundleHandle`, tip strategies, landing targets, fallback policies, a landing estimator and optional Prometheus metrics. See [`rome-jito-bundler/README.md`](rome-jito-bundler/README.md). |
 | `rome-meta-hook` | Client for the Rome Meta-Hook Router program: managing Token-2022 transfer-hook configurations, resolving extra account metas, and building transfers with compute-budget estimates. |
 | `rome-meteora` | Readers for Meteora DAMM v1 and DAMM v2 pools, used for price derivation. The pool, vault and swap layouts are decoded by Rome's own code; no Meteora source is included. |
@@ -92,13 +92,26 @@ The workspace has path dependencies on two sibling repositories:
   <https://github.com/rome-protocol/rome-evm>
 - `../mollusk`: <https://github.com/rome-protocol/mollusk>
 
+### Compatibility
+
+Use these versions together:
+
+| Repository | Version |
+|------------|---------|
+| `rome-sdk` | `v0.9.0` |
+| `mollusk` | `v0.9.0` (required) |
+| `rome-evm` | `v0.9.0` (commit `5ae501d`) |
+
+`rome-sdk` `v0.9.0` needs `mollusk` `v0.9.0`: it uses functions that earlier `mollusk`
+revisions do not have.
+
 Clone all three next to each other:
 
 ```bash
 mkdir rome && cd rome
-git clone https://github.com/rome-protocol/rome-sdk.git
-git clone https://github.com/rome-protocol/rome-evm.git
-git clone https://github.com/rome-protocol/mollusk.git
+git clone --branch v0.9.0 https://github.com/rome-protocol/rome-sdk.git
+git clone --branch v0.9.0 https://github.com/rome-protocol/rome-evm.git
+git clone --branch v0.9.0 https://github.com/rome-protocol/mollusk.git
 # rome/
 # ├── rome-sdk/
 # ├── rome-evm/
@@ -147,6 +160,11 @@ cargo test -p rome-jito-bundler --features ci
 The general pattern is `cargo <check|build|test> -p <crate> --features ci`.
 Running `cargo check -p rome-sdk` without a network feature fails while
 compiling `rome-evm`.
+
+To build for another network, name the crate, for example
+`cargo build -p rome-sdk --features testnet` (or `mainnet`). The same
+flag at the workspace root fails to compile `rome-evm`, because some
+members enable `ci` by default.
 
 `rome-utils`, `rome-obs` and `rome-meteora` do not depend on `rome-evm`
 and build without extra features:
@@ -204,8 +222,22 @@ rome-sdk = { path = "../rome-sdk/rome-sdk", features = ["testnet"] }
 
 Pick the network feature (`ci`, `testnet` or `mainnet`) that matches the
 Rome EVM deployment you target. Your project also needs the same
-`[patch.crates-io]` entries as this repository's root `Cargo.toml`
-(patches only take effect from the top-level workspace).
+`[patch]` entries as this repository's root `Cargo.toml` (patches only
+take effect from the top-level workspace).
+
+One of them points `mollusk` at the sibling checkout. `rome-evm` names
+`mollusk` by git revision, while this workspace uses `../mollusk`; without
+the patch a build links two different copies of it. A workspace that
+depends on the SDK, such as [rome-apps](https://github.com/rome-protocol/rome-apps),
+needs:
+
+```toml
+[patch."https://github.com/rome-protocol/mollusk"]
+mollusk = { path = "../mollusk" }
+```
+
+Check with `cargo tree -i mollusk`: it must show one `mollusk`, from the
+sibling path.
 
 The source repository is
 `https://github.com/rome-protocol/rome-sdk`. A plain git dependency
@@ -373,6 +405,13 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 ```
+
+---
+
+Operator settings of the proxy and the indexer are described in
+[`docs/PROXY_STORAGE_AND_PRICE_SETTINGS.md`](docs/PROXY_STORAGE_AND_PRICE_SETTINGS.md),
+and priority fees in [`docs/PRIORITY_FEE.md`](docs/PRIORITY_FEE.md). Changes
+are listed in [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 

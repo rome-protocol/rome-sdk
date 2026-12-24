@@ -51,50 +51,64 @@ impl IterativeTxHolder {
         }
     }
 
-    fn tx_data(&self, unique: u64, limit: u64) -> Vec<u8> {
+    fn tx_data(transmit_tx: &TransmitTx, session: u64, unique: u64, limit: u64) -> Vec<u8> {
         // Stamped 0 here — `IterativeTx::compose_with_cu_override` (shared
         // with the non-holder path) re-stamps every leg with the final,
         // holder-surcharged priority once cu/cu_price settle.
         let mut data = vec![crate::instruction::Instruction::DoTxHolderIterative as u8];
         data.extend(unique.to_le_bytes());
-        data.extend(self.session.to_le_bytes());
-        data.extend(self.transmit_tx.resource.holder());
+        data.extend(session.to_le_bytes());
+        data.extend(transmit_tx.resource.holder());
         data.extend(limit.to_le_bytes());
-        data.extend(self.transmit_tx.hash.as_bytes());
-        data.extend(self.transmit_tx.chain_id.to_le_bytes());
-        data.append(&mut self.transmit_tx.resource.fee_block(0));
+        data.extend(transmit_tx.hash.as_bytes());
+        data.extend(transmit_tx.chain_id.to_le_bytes());
+        data.append(&mut transmit_tx.resource.fee_block(0));
 
         data
     }
 
-    fn ixs(&self) -> ProgramResult<Vec<OwnedAtomicIxBatch>> {
-        let mut emu = self.iterative_tx.emulation.clone().expect("emulation expected");
+    /// The execute legs of a holder-routed iterative tx, a pure function of the tx and its
+    /// transmit plan so the route can be composed before anything is sent.
+    fn legs(iterative_tx: &IterativeTx, transmit_tx: &TransmitTx, session: u64) -> ProgramResult<Vec<OwnedAtomicIxBatch>> {
+        let mut emu = iterative_tx.emulation.clone().expect("emulation expected");
 
         emu.add_tx_holder(
-            &self.transmit_tx.program_id,
-            self.transmit_tx.chain_id,
-            self.iterative_tx.resource().holder_index(),
-            &self.payer().pubkey(),
+            &transmit_tx.program_id,
+            transmit_tx.chain_id,
+            iterative_tx.resource().holder_index(),
+            &transmit_tx.payer().pubkey(),
         );
-        let count = self.iterative_tx.ixs.as_ref().expect("ixs expected").len() as u64;
+        let count = iterative_tx.ixs.as_ref().expect("ixs expected").len() as u64;
 
         let ixs = (0..count)
             .map(|unique| {
-                let data = self.tx_data(unique, self.iterative_tx.limit.unwrap_or(iterative::OPCODE_START));
-                TxBuilder::build_ix(&self.transmit_tx.program_id, &emu, data)
+                let data = Self::tx_data(transmit_tx, session, unique, iterative_tx.limit.unwrap_or(iterative::OPCODE_START));
+                TxBuilder::build_ix(&transmit_tx.program_id, &emu, data)
             })
             .collect();
 
         // Holder-routed leg (`DoTxHolderIterative`) runs an on-chain keccak256
         // over the full RLP that the inline-shape Mollusk measurement
         // (`iterative_tx.cu`) never saw — add the holder surcharge on top,
-        // every leg pays it every iteration (follow-up fix).
-        let cu = atomic::holder_cu(self.iterative_tx.cu, self.transmit_tx.rlp.len());
+        // every leg pays it every iteration.
+        let cu = atomic::holder_cu(iterative_tx.cu, transmit_tx.rlp.len());
         // `terminal=true` — DoTxHolderIterative ix data carries no rlp (read
-        // on-chain from the holder account), unlike `self.iterative_tx.request`'s
+        // on-chain from the holder account), unlike `iterative_tx.request`'s
         // rlp (the full signed tx, used for hashing) — the shape must be
         // declared explicitly, not inferred.
-        self.iterative_tx.compose_with_cu_override(ixs, cu, true)
+        iterative_tx.compose_with_cu_override(ixs, cu, true)
+    }
+
+    /// Whether the holder route of `tx` composes: every execute leg (with the holder account
+    /// added) is within the v1 account bound and fits one packet. Nothing is sent.
+    pub(crate) fn composes(tx: &IterativeTx) -> bool {
+        let Request::Tx(rlp) = &tx.request else { return false };
+        let transmit_tx = TransmitTx::new(tx.program_id, tx.chain_id, tx.cli.clone(), tx.resource().clone(), rlp.clone(), tx.hash);
+        Self::legs(tx, &transmit_tx, 0)
+            .and_then(|legs| {
+                legs.iter().try_for_each(|leg| super::builder::composes_in_one_packet(leg, &transmit_tx.payer()))
+            })
+            .is_ok()
     }
 }
 
@@ -115,7 +129,7 @@ impl AdvanceTx<'_> for IterativeTxHolder {
             }
             Steps::Execute => {
                 self.step = Steps::Confirm;
-                let ixs = self.ixs()?;
+                let ixs = Self::legs(&self.iterative_tx, &self.transmit_tx, self.session)?;
 
                 Ok(IxExecStepBatch::ParallelUnchecked(ixs, TxVersion::V1))
             }
@@ -139,7 +153,7 @@ impl AdvanceTx<'_> for IterativeTxHolder {
                         tracing::error!(
                             "Failed to get status of iterative tx, tx_hash: {}, error: {}",
                             self.transmit_tx.hash,
-                            e
+                            rome_solana::redact::redact_urls_in(&e.to_string())
                         );
                         Ok(IxExecStepBatch::ConfirmationIterativeTx(false))
                     }

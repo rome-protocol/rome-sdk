@@ -1,0 +1,108 @@
+{
+ "_note": "Rubicon (Rome chain 7531, mainnet, program RomePq9X3iAoTr813HR7uRarafFDUJty6GdiEceYpzX) Solana tx, shape rome_cctp_message_transmitter: Rome instruction whose CPI calls the CCTP V2 message transmitter program. Raw getTransaction result (encoding base64, maxSupportedTransactionVersion 1, commitment confirmed). Fixture for rome_program_logs_only: parsed with the setting off and on, the results must be equal.",
+ "signature": "57uFNKL9X6NABsCsPKrVfvZHso4KhLeGjvA7tm4aXHkKKo5pBy5CHVfKgis1LzyEY7nTx1UTvfopb34WFrduRfDz",
+ "result": {
+  "transaction": [
+   "gQEABR8AAADiKxok/x3vC0YoXPR5TWUxr9/Va/mmZhjxeF1pgWArLgENp+WtqntXxlE+czSWo00JJmz30H+hirh/U4VlVy/rP+MHbq7us12Dfla4X7yoM1XeoxQbnP1bkLPoxu58CjSULz10kFyMp8ks0wDFEWvOurQ2ScYBSJS1hxOE8F1XGa1YUcWbeNL/vTIYd2yk/NfGQPpuiVweRuEZzV2Va98f8+VbuSNZKYSdD2qdpSC6JMQU4nMLPMzOPDv9SxcdKsqOkoPr5KHORzn+mB3Rw/pii23wdAhXmJ0TJfd/sTwmZ5G9qbB1MH1Mhcsd0HJ8ztD5vnGCzoamzz0hlr2gov6NZ/m5WQitpPSpvdZjgxn8gQ7NfnlcIsy7kMp2knafNWsMCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABlrSdvIWsHyjj60NGgAcjtRWZBn3Ya+3s+C/JzWsp2ymX8gc4Z7c0tLDQLAvphvh1brd4VkoM935IAnYz2hUVb723aY/iEskzu3VbOPUS7bKYl5EZglycQ5+NQccDoBI5TgciZbReqxZs3atdsgG8CkFtqcDOtpXhyqcxMqu7DQBAAAAAAAAAONQBwAAAAAEAOgAAAkMTAMIAQIDBAUKAAYHCwwAAeGd+PQqWCKZk9J3TOsOqtCN2NppAQAAAAAAAAD5Ayt0hRTqJLRbglLalFVezdGU3CaMzxp63+NPt7ArvFsqgLkCxEELkYcpGKY3pvx2pEUz1xHInkEArAsFl8QJiIZUElzViQVBngAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAghDcKTLYV69F+wBoay0JnG0fXJgHj358vNQJztAbiMffUguEQslJ1XNDTWZsKgZlkNMDz4ox21DxHo+WBExb39Ib43+VALIIgj807bKBc0u5YU7Vitd72UOxXcAD7ppqWAM2Fhre4r9aKazVfhsW9HJsNwj1fDbvCRPXS80+5bhkWBsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABeAAAAAEAAAAFAAAABqshr2wLKK/Tk60C12j0uzD+ZtfVqEUehDYfZF/85lAppl/IHQ/vqIYMs7g/CJsCJL6KZoe3rkn1lMC5tNfpOJMAAAAAAAAAAAAAAAAotaDpxiGlutqlNiGbOiKMgWjPXQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH0AAAB9AAAAABxvp6877brTo9ZfNqq8l0MbG75MLS9uDkfKYCA0UvXWEAAAAAAAAAAAAAAAA4Umlpb4rWb6Rjsl7LWbI2djtTwQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABvNlPuVkIraT0qb3WY4MZ/IEOzX55XCLMu5DKdpJ2nzVrDAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAII6+qDCxSqdSeB/n3LcewmeMRtKPilNH7iUCNWVRX2WTruJjZ/FiWP6sz7ygG2ZWjzL6aKJ/Doorv6b52o7bLDZSvgmzgTdQRclYkC73QBg71YEGmaTGG9uEFKiPQRSKIHCJqXYRA+2nGKBrMvODO8iTjZUIuVCGFhSsSd0VYhe8Ne0CQ==",
+   "base64"
+  ],
+  "meta": {
+   "err": null,
+   "status": {
+    "Ok": null
+   },
+   "fee": 5001,
+   "preBalances": [
+    4945229378,
+    2456880,
+    1076960,
+    1076960,
+    2824480,
+    1046480,
+    940880,
+    4886960,
+    1,
+    1141440,
+    1141472,
+    101696520,
+    1252800
+   ],
+   "postBalances": [
+    4945219377,
+    2456880,
+    1076960,
+    1076960,
+    0,
+    1046480,
+    945880,
+    7711440,
+    1,
+    1141440,
+    1141472,
+    101696520,
+    1252800
+   ],
+   "innerInstructions": [
+    {
+     "index": 0,
+     "instructions": [
+      {
+       "programIdIndex": 10,
+       "accounts": [
+        7,
+        1,
+        4
+       ],
+       "data": "DrT2TSyUig1mfF2HNHt3Z8DT48aytgpXCBWEK3ybvRCmS525fByqvGFmkUWwUkLKykKXxreaRL7msKC4LPnXKm1BqMBUguq4y3h5boW9wWRShnCDwTbe6WhqZLUq17FeLKag3gKR9bS6vbZk7CSJmXLaxNPj4SQRH61KwiXa8RLDtut9npQjrgmid6DD4QBxWUai3KxvZwLrTAEiQmj4ksPs8c3ViDckZjD54rr89E8nnduyjhfwMbJMQ7AKCnRKBfSttMrBJT9dcSuzjRR16hwmwNVrr6kw5xDb14N7B2Locx6wWSkoNFxUbgYXSbyBC8UfbCH4RAVeE7SvYrDrsR6n63gdwGtZHQptqpjBWZ5PMWUDJPuBJpWiCs9nWEfQQ9xVyUNUBdq2LsNFhicaaaj2b3cqidy4ySBz7hLnUvsbzpy6M8X6hNevn1DRd9dwr9cGS632Zdi18T3UVehHGCRojwJvrSrhyyq5AtFuvV94Ybgj2U1K7nbDyoPZWtcEke7Nxua4w9Mx3earDuZTj4tAG4i27rdrDEUhkC1jWQVFSC4nHBsnwdUpJhdFRiwzHAiiEbYQUd3yZMhGTUydWmbHrenNXCyZJBwatR5CjHzGj3RD8bkqYPhBtE1LmvudXzw3uvefPrpYNUpjM8NbGdPxBUYuMrq5EK7YEHDFqeuoWXzhBKW7GbYqCn5T7rDZ71ocMC1fD",
+       "stackHeight": 2
+      },
+      {
+       "programIdIndex": 8,
+       "accounts": [
+        0,
+        6
+       ],
+       "data": "3Bxs4PckVVt51W8w",
+       "stackHeight": 2
+      }
+     ]
+    }
+   ],
+   "logMessages": [
+    "Program RomePq9X3iAoTr813HR7uRarafFDUJty6GdiEceYpzX invoke [1]",
+    "Program log: Instruction: Atomic transaction",
+    "Program data: Q0hBSU5fSUQ= ax0AAAAAAAA=",
+    "Program CCTPV2Sm4AdWt5296sk4P66VBZ7bEhcARwFaaS9YPbeC invoke [2]",
+    "Program log: Instruction: ReclaimEventAccount",
+    "Program CCTPV2Sm4AdWt5296sk4P66VBZ7bEhcARwFaaS9YPbeC consumed 145228 of 216780 compute units",
+    "Program CCTPV2Sm4AdWt5296sk4P66VBZ7bEhcARwFaaS9YPbeC success",
+    "Program log: Commit",
+    "Program data: RVZFTlRfTE9H VV7N0ZTcJozPGnrf40+3sCu8Wyo= Ag== g9+XA6IC0bDyB4Yeq3IIKSxFSwQhS+tZ0XBefkFI+lk= KRimN6b8dqRFM9cRyJ5BAKwLBZfECYiGVBJc1YkFQZ4= ",
+    "Program data: RVhJVF9SRUFTT04= AA== EAAAAAAAAAA= U3VjY2VlZChTdG9wcGVkKQ== ",
+    "Program data: U0xPVA== q9/mGwAAAAA=",
+    "Program data: VElNRVNUQU1Q qVj0agAAAAA=",
+    "Program data: R0FTX1JFQ0lQSUVOVA== 4Z349CpYIpmT0ndM6w6q0I3Y2mk=",
+    "Program data: R0FTX1ZBTFVF AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJxE=",
+    "Program data: R0FTX1BSSUNF AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFOoktFs=",
+    "Program 11111111111111111111111111111111 invoke [2]",
+    "Program 11111111111111111111111111111111 success",
+    "Program log: Heap 48824",
+    "Program RomePq9X3iAoTr813HR7uRarafFDUJty6GdiEceYpzX consumed 435767 of 479459 compute units",
+    "Program RomePq9X3iAoTr813HR7uRarafFDUJty6GdiEceYpzX success"
+   ],
+   "preTokenBalances": [],
+   "postTokenBalances": [],
+   "rewards": [],
+   "loadedAddresses": {
+    "writable": [],
+    "readonly": []
+   },
+   "computeUnitsConsumed": 435775,
+   "costUnits": 439722
+  },
+  "version": 1,
+  "slot": 468115371,
+  "transactionIndex": 83,
+  "blockTime": 1794398377
+ }
+}

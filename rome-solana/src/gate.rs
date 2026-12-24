@@ -239,7 +239,7 @@ mod tests {
         assert!(tx_v1_gate_active(&client).await.is_err());
     }
 
-    // B4: `require_v1_gate` is the pure-v1 binary's boot assert — active =
+    // `require_v1_gate` is the pure-v1 binary's boot assert — active =
     // Ok, inactive = a named Err (refuse startup), never a silent downgrade.
     #[test]
     fn require_v1_gate_active_is_ok() {
