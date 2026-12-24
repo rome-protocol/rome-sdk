@@ -1,0 +1,86 @@
+{
+ "_note": "Hadrian (Rome chain 200010, devnet, program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf) Solana tx, shape ed25519_unsigned_dotx: an Ed25519SigVerify111... instruction before an unsigned DoTx. Raw getTransaction result (encoding base64, maxSupportedTransactionVersion 1, commitment confirmed). Fixture for rome_program_logs_only: parsed with the setting off and on, the results must be equal.",
+ "signature": "241nUD7h9FRUgYyszP3nDeKVZKkXnMtuhz8LvMi3NuNmpcaQgFgmsdeakgUFhK1B2zMZgjdJzDvJACeUEM6ZJfnz",
+ "result": {
+  "transaction": [
+   "gQEABgwAAAAEFrClGnNR6dhwLkyeLbhqBVeFrEbJ+vWi0P2l19I6GQIKNqPLJl7HudJQPEmpn0460rOCDMzlzXB2W8KKLlS7c11h/HkayYc+gLnLnDb9gV0TC4t9zYDIPFEIPUee6R/BQ8sDYL7D/HYVFja1Hcr5qCBnR8LycwzpZAxM++KBOzL89FzztOyZG7Pe5YHJmwoN8IT96GrICgXK6CdLKgeM8wsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAN9RtZ8k/u+EvlCj4ONQP8FcHRJJ/SKZPzKcESAAAAABj9U8ou0p4q0Je8P0b1wyREkBZo4FQzldl1LytkWtiwGp9UXGHvRZjXa1ARV/cLAwSTGjyFWdaXbustfCAAAAD4vP/uJYOw0s5UPF2KtRvE1Fz+mqsXAzwJy4aEU2z4gz5bSiScvvCpPOhb6BXEqXhF7DSQc4cmW5C1LBdklUtw2WwEAAAAABAUAxQAGCJkAAQAwAP//EAD//3AAVQD//zajyyZex7nSUDxJqZ9OOtKzggzM5c1wdlvCii5Uu3Nd3ZAknZ1iL5oiriNPAStn0Kxuf1V76vUi4e3fPlPIXlaWE7QoZaePVkXiheTgNBre1viH4FqIpngBTSstcy7nClJvbWUgYXV0aG9yaXphdGlvbgoweDY5NjliMTUwNGYyZTYxZTAxMzk4NTg0NTg2OTQxYmZmM2JhZjA2NWJjNzBhMzNiMmQ2NTFjZWRiMzZiZDZhY2YEBwAIAQIJAwAAAAAAAAAAAAAC+IyDAw1KAoCFGiyu4JCCaqSU2uJJMC2bPFkHFmb+qsv/1IJDxJqAuGQ2i4dyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGkhlbGxvIGZyb20gU29sYW5hIG9uIFJvbWUhAAAAAAAAwDSdoSvGaSIKy/mRJHrNFRv1UVJ88+7uZ4Qm1XMX+iWnoIoUjTuVttIKybsrCG/PvnIFMXRRR9MgQmZa5ubPrws=",
+   "base64"
+  ],
+  "meta": {
+   "err": null,
+   "status": {
+    "Ok": null
+   },
+   "fee": 10000,
+   "preBalances": [
+    12245512448,
+    1076960,
+    1046480,
+    7570240,
+    1,
+    1,
+    1141440,
+    0,
+    2296800,
+    10215880
+   ],
+   "postBalances": [
+    12245497448,
+    1076960,
+    1046480,
+    7575240,
+    1,
+    1,
+    1141440,
+    0,
+    2296800,
+    10215880
+   ],
+   "innerInstructions": [
+    {
+     "index": 1,
+     "instructions": [
+      {
+       "programIdIndex": 4,
+       "accounts": [
+        0,
+        3
+       ],
+       "data": "3Bxs4PckVVt51W8w",
+       "stackHeight": 2
+      }
+     ]
+    }
+   ],
+   "logMessages": [
+    "Program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf invoke [1]",
+    "Program log: Instruction: Atomic transaction",
+    "Program data: Q0hBSU5fSUQ= Sg0DAAAAAAA=",
+    "Program log: Commit",
+    "Program data: RVhJVF9SRUFTT04= AA== EAAAAAAAAAA= U3VjY2VlZChTdG9wcGVkKQ== ",
+    "Program data: U0xPVA== R+0QHwAAAAA=",
+    "Program data: VElNRVNUQU1Q kr30agAAAAA=",
+    "Program data: R0FTX1ZBTFVF AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "Program data: R0FTX1BSSUNF AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "Program 11111111111111111111111111111111 invoke [2]",
+    "Program 11111111111111111111111111111111 success",
+    "Program log: Heap 14016",
+    "Program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf consumed 80749 of 88886 compute units",
+    "Program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf success"
+   ],
+   "preTokenBalances": [],
+   "postTokenBalances": [],
+   "rewards": [],
+   "loadedAddresses": {
+    "writable": [],
+    "readonly": []
+   },
+   "computeUnitsConsumed": 80749,
+   "costUnits": 85644
+  },
+  "version": 1,
+  "slot": 521203015,
+  "transactionIndex": 19,
+  "blockTime": 1794424210
+ }
+}

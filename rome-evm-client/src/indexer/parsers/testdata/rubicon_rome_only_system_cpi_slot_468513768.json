@@ -1,0 +1,118 @@
+{
+ "_note": "Rubicon (Rome chain 7531, mainnet, program RomePq9X3iAoTr813HR7uRarafFDUJty6GdiEceYpzX) Solana tx, shape rome_only_system_cpi: one Rome instruction (DoTxUnsigned) that CPIs System, no other instruction (a v1 tx carries its compute budget in its config). Raw getTransaction result (encoding base64, maxSupportedTransactionVersion 1, commitment confirmed). Fixture for rome_program_logs_only: parsed with the setting off and on, the results must be equal.",
+ "signature": "5a4EoF3s6qZ4Y2Ty8Yw88coV8QniiBjf4kiVEXK4W6dbFnNmRFoPgPuoMwpgsq3igwdvU4Ne7mJbQMLXHcVfuDRf",
+ "result": {
+  "transaction": [
+   "gQEAEBwAAACqoZa4dHTOpLUVFk1D9kTBCEfMNBXs/QdsZbRzHRkhLQEYCISltEl+xfvYrIm5lhHMt7FfMdQ83KyPI4ViM/Pv0Jgo+7nHxORbNAN1ECTYyBSeG1OXMvYBfnmxynlO7UeKKilWdDY1HrpSqgjjcfGuDhk0VG8UAlaU8nooWEYLxQC9RIfRuhmkLj6HEMi70KT72lCoCr8no/4ZY8+0nJpw7Z9eEqwxGD0bRXzVwBAw0JOxszPpjQWUWa558mYrWBuZEWgTyAT/vB3gBukXzlDespA8npaQUa7U3ZD63AuIN2QAc0OjszxMOkALayptLuX41F/ArBIuQCNuTSsE0WTj86X4AZXx+1kV97sAxyw80MH0OT9SdmEoj/Im8TqCdTry7gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKelgUrh3QGpt+Rj1gppqhCwU6UiuB0RactVOCxkaj5Is+tJ3r8qoZ8fX/ibg1R3ImRATNYeatjwqqEh2MXE1uzWnDBEWL79aDn99L5bhn5ewIkahVofuZyeUiXRI5ljeOv4vcJNu9AExwjpLwTW86ZKHeEprA4yE88QY6I2qKs4+NuKkE+D+azUlIPEaqpmQdz18Y6rwZhXJBO24CjSXHmAxRwQ0De3fNx/UJHIUjySOnRptGl6yrDrNi3/V1rJDaWwcps80lFXrRkS9OtlGdb5CG5BjLhuLHw6ZzNOTRLZzvpA0mW1Ue3H8ngOs6aBnhU+lDWuXwwncf/KZphsonJWvudSCeeTE7KAMJyJd3Ltq/UTdGbW7THx0cKeVLkDJleGCXKSVYZMsVq5mNYB5+CGqLbaBaJvK+7e9zCZkuGGzzNf4a/wBtc1rPUCVzeXud7rFpiL9gIur+F9p2GPLSr6TmoMJ9WQHGH//MKxUsWlJi+mfbY4b/UJEaAzU99Hi0FdFzxxOzkX/aZwtaFs51ow9Iycb8MFnaOk8ZPkF+fvlOByJltF6rFmzdq12yAbwKQW2pwM62leHKpzEyq7sNAZa0nbyFrB8o4+tDRoAHI7UVmQZ92Gvt7Pgvyc1rKdscJkUAACAIAAA6AMAFxftAAgAAQkKCwwNAwQOBQ8GEBESExQVFgcCEfjqgh1rghOBgICEAcnDgJTr3XQkVwTepMXKqwoXhsNagCk5uYC4xK4nhhsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEYDFHBDQN7d83H9QkchSPJI6dGm0aXrKsOs2Lf9XWskM1pwwRFi+/Wg5/fS+W4Z+XsCJGoVaH7mcnlIl0SOZY3iz60nevyqhnx9f+JuDVHciZEBM1h5q2PCqoSHYxcTW7vpOagwn1ZAcYf/8wrFSxaUmL6Z9tjhv9QkRoDNT30eLA5JL3FnUm694/3NT9t9g+qmS1bRvpMOql6LuRnwwRMQx87iEoEQE8qconyd3iPoVYNBTxdPfWpSKvcKQbKB74Bg==",
+   "base64"
+  ],
+  "meta": {
+   "err": null,
+   "status": {
+    "Ok": null
+   },
+   "fee": 5000,
+   "preBalances": [
+    5956824783,
+    1433760,
+    25915880,
+    940880,
+    1433760,
+    1475520,
+    1433760,
+    1433760,
+    1,
+    0,
+    1823831,
+    1824130,
+    0,
+    1663440,
+    1825031,
+    0,
+    48699120,
+    1663440,
+    0,
+    1663440,
+    1823631,
+    1663440,
+    1252800,
+    1141440
+   ],
+   "postBalances": [
+    5956814783,
+    1433760,
+    25920880,
+    940880,
+    1433760,
+    1475520,
+    1433760,
+    1433760,
+    1,
+    0,
+    1823831,
+    1824130,
+    0,
+    1663440,
+    1825031,
+    0,
+    48699120,
+    1663440,
+    0,
+    1663440,
+    1823631,
+    1663440,
+    1252800,
+    1141440
+   ],
+   "innerInstructions": [
+    {
+     "index": 0,
+     "instructions": [
+      {
+       "programIdIndex": 8,
+       "accounts": [
+        0,
+        2
+       ],
+       "data": "3Bxs4PckVVt51W8w",
+       "stackHeight": 2
+      }
+     ]
+    }
+   ],
+   "logMessages": [
+    "Program RomePq9X3iAoTr813HR7uRarafFDUJty6GdiEceYpzX invoke [1]",
+    "Program log: Instruction: Atomic unsigned transaction",
+    "Program data: Q0hBSU5fSUQ= ax0AAAAAAAA=",
+    "Program log: Commit",
+    "Program data: RVZFTlRfTE9H 6910JFcE3qTFyqsKF4bDWoApObk= Ag== JGZNdX38WYfHKIh3zIKGDJFaRDkpdrvKjIzDHd0VDJE= YDFHBDQN7d83H9QkchSPJI6dGm0aXrKsOs2Lf9XWskM= 7w2Lb9os66QdoV1AldHaOSoNL47Qxse8D0z6yMKAtW0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB66vlDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABq9acy",
+    "Program data: RVZFTlRfTE9H 6910JFcE3qTFyqsKF4bDWoApObk= Ag== JGZNdX38WYfHKIh3zIKGDJFaRDkpdrvKjIzDHd0VDJE= NacMERYvv1oOf30vluGfl7AiRqFWh+5nJ5SJdEjmWN4= 5i32yLSoX+GmfbRNwS3l2zMPesZrctxliv7fD0pBW0MAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaftCXTZwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABq9acs",
+    "Program data: RVZFTlRfTE9H 6910JFcE3qTFyqsKF4bDWoApObk= Ag== JGZNdX38WYfHKIh3zIKGDJFaRDkpdrvKjIzDHd0VDJE= LPrSd6/KqGfH1/4m4NUdyJkQEzWHmrY8KqhIdjFxNbs= /2FJGpMREt3xvYFHzRtkE3X3n1glEm1mVICHRjT9Cs4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAvG825kwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABq9acs",
+    "Program data: RVZFTlRfTE9H 6910JFcE3qTFyqsKF4bDWoApObk= Ag== JGZNdX38WYfHKIh3zIKGDJFaRDkpdrvKjIzDHd0VDJE= vpOagwn1ZAcYf/8wrFSxaUmL6Z9tjhv9QkRoDNT30eI= 6qAgxhzEeXEoE0Yc4VOJSpamwAsh7Qz8J5jR+anpyUoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABfV8FgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABq9acP",
+    "Program data: RVhJVF9SRUFTT04= AA== EQAAAAAAAAA= U3VjY2VlZChSZXR1cm5lZCk= AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "Program data: U0xPVA== 6PPsGwAAAAA=",
+    "Program data: VElNRVNUQU1Q N6f1agAAAAA=",
+    "Program data: R0FTX1ZBTFVF AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "Program data: R0FTX1BSSUNF AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "Program 11111111111111111111111111111111 invoke [2]",
+    "Program 11111111111111111111111111111111 success",
+    "Program log: Heap 50472",
+    "Program RomePq9X3iAoTr813HR7uRarafFDUJty6GdiEceYpzX consumed 553702 of 1350000 compute units",
+    "Program RomePq9X3iAoTr813HR7uRarafFDUJty6GdiEceYpzX success"
+   ],
+   "preTokenBalances": [],
+   "postTokenBalances": [],
+   "rewards": [],
+   "loadedAddresses": {
+    "writable": [],
+    "readonly": []
+   },
+   "computeUnitsConsumed": 553758,
+   "costUnits": 557433
+  },
+  "version": 1,
+  "slot": 468513768,
+  "transactionIndex": 86,
+  "blockTime": 1794484023
+ }
+}

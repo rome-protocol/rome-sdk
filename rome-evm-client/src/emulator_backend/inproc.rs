@@ -22,7 +22,7 @@ use {
 
 /// Layers caller-supplied account overrides over a base [`AccountStorage`].
 /// Same shape as the reference `OverrideStorage` in the standalone
-/// emulator RPC service (`emulator/api/src/overrides.rs`),
+/// emulator RPC service,
 /// adapted to wrap an `Arc<dyn AccountStorage>` base (rome-sdk's
 /// `InprocEmulator` already has one) instead of a raw RPC client.
 struct OverrideStorage {

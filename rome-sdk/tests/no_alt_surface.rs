@@ -5,10 +5,9 @@
 //! it catches a reintroduced `use` or a stray reference even if it happens
 //! to compile (e.g. a vendored-looking local shim).
 //!
-//! Mutation-proof: this test is RED today (the ALT subsystem still exists);
-//! after Slice S1's deletion it must go GREEN. Verified by re-adding a
-//! scratch `use solana_address_lookup_table_interface::state::AddressLookupTable;`
-//! locally and confirming the test fails, per the plan's TDD step.
+//! Mutation-proof: verified by re-adding a scratch
+//! `use solana_address_lookup_table_interface::state::AddressLookupTable;`
+//! locally and confirming the test fails.
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -27,7 +26,7 @@ const BANNED_PATTERNS: &[&str] = &[
     "alt_provision",
 ];
 
-/// Every dir the plan names as in-scope for the removal.
+/// Every dir that is in scope for the removal.
 fn scan_dirs(workspace_root: &Path) -> Vec<PathBuf> {
     ["rome-solana/src", "rome-evm-client/src", "rome-sdk/src", "rome-jito-bundler/src"]
         .iter()
@@ -96,14 +95,12 @@ fn alt_subsystem_has_no_source_references() {
     );
 }
 
-/// Patterns naming the legacy Solana-tx sender B4 removes: the legacy
-/// compose fns, the `TxVersion::Legacy` variant/tag, the S2.0 selection API,
+/// Patterns naming the removed legacy Solana-tx sender: the legacy
+/// compose fns, the `TxVersion::Legacy` variant/tag, the version selection API,
 /// and the three per-family retag macros. Source-text gate — catches a
 /// reintroduced reference even if it happens to compile.
 ///
-/// Mutation-proof: RED today (the legacy sender still exists — ~50 raw hits
-/// per the B4 spec's exhaustiveness grep); GREEN after B4's A-E land.
-/// Verified by re-adding a scratch `compose_legacy_solana` token locally and
+/// Mutation-proof: verified by re-adding a scratch `compose_legacy_solana` token locally and
 /// confirming the test fails, then removing it.
 const LEGACY_SENDER_BANNED_PATTERNS: &[&str] = &[
     "compose_legacy_solana",
@@ -169,7 +166,7 @@ fn legacy_sender_has_no_source_references() {
 
     assert!(
         hits.is_empty(),
-        "legacy Solana-tx sender surface still present (B4 removal incomplete):\n{}",
+        "legacy Solana-tx sender surface still present:\n{}",
         hits.join("\n")
     );
 }

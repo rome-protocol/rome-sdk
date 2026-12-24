@@ -24,7 +24,9 @@ use {
     },
 };
 
-pub const EXTRA_CU_CALL: u32 = 100_000;
+/// Extra CU the estimate/eth_call path adds on top of `EXTRA_CU`.
+// Estimate pad = 50K + 50K = 100K flat; measured estimate/send gaps reach about 44K.
+pub const EXTRA_CU_CALL: u32 = 50_000;
 
 pub struct AtomicCall {
     pub program_id: Pubkey,
@@ -38,6 +40,7 @@ pub struct AtomicCall {
     store: HashMap<Pubkey, Account>,
     upgradeable_elf: HashMap<Pubkey, Account>,
     pub cu_price: Option<u64>,
+    measure_unlimited_log: bool,
 }
 
 impl AtomicCall {
@@ -73,7 +76,15 @@ impl AtomicCall {
             store,
             upgradeable_elf,
             cu_price,
+            measure_unlimited_log: false,
         }
+    }
+
+    /// Measure CU and heap with a log collector that has no byte limit
+    /// (`measure_unlimited_log`; off by default).
+    pub fn with_measure_unlimited_log(mut self, on: bool) -> Self {
+        self.measure_unlimited_log = on;
+        self
     }
     pub fn tx_data(&self) -> Vec<u8> {
         let mut data = vec![crate::instruction::Instruction::DoCall as u8];
@@ -109,6 +120,7 @@ impl AtomicCall {
                 CuPad::Flat(EXTRA_CU + EXTRA_CU_CALL),
                 EXTRA_HEAP,
                 None,
+                self.measure_unlimited_log,
             )?;
             self.ix = Some(OwnedAtomicIxBatch::new_composible_owned(
                 ix,

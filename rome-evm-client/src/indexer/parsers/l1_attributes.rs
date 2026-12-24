@@ -133,6 +133,7 @@ pub fn create_l1_attributes_tx(
         // L1-attributes is a synthetic deposit (type 0x7e), not Solana-originated.
         origination: Origination::Ecdsa,
         solana_signer: None,
+        signing_hash: None,
     }
 }
 

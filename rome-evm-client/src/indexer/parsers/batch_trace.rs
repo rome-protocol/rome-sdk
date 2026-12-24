@@ -130,13 +130,25 @@ fn parse_call_boundary(line: &str) -> Option<usize> {
 }
 
 /// Parse `Program <pubkey> invoke [depth]` → `Some((pubkey, depth))`.
-fn parse_cpi_invoke(line: &str) -> Option<(String, u32)> {
+pub(crate) fn parse_cpi_invoke(line: &str) -> Option<(String, u32)> {
+    parse_cpi_invoke_ref(line).map(|(id, depth)| (id.to_string(), depth))
+}
+
+/// `parse_cpi_invoke` without allocating: the program id borrows from `line`.
+pub(crate) fn parse_cpi_invoke_ref(line: &str) -> Option<(&str, u32)> {
     let after_program = line.strip_prefix("Program ")?;
     let (program_id, rest) = after_program.split_once(' ')?;
     let depth_part = rest.strip_prefix("invoke [")?;
     let depth_str = depth_part.strip_suffix(']')?;
     let depth = depth_str.parse().ok()?;
-    Some((program_id.to_string(), depth))
+    Some((program_id, depth))
+}
+
+/// The program id of a `Program <pubkey> success` or `failed...` line, borrowed from `line`.
+pub(crate) fn parse_cpi_exit_ref(line: &str) -> Option<&str> {
+    let after_program = line.strip_prefix("Program ")?;
+    let (program_id, rest) = after_program.split_once(' ')?;
+    (rest == "success" || rest.starts_with("failed")).then_some(program_id)
 }
 
 /// Parse `Program <pubkey> success` or `failed: ...` → `Some((pubkey, success))`.

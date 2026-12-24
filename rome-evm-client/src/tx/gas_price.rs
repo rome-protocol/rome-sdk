@@ -15,6 +15,15 @@ use {
     std::sync::Arc,
 };
 
+/// The one test for a gas-token rate the gas price accepts; price managers check
+/// a rate with it before they cache it.
+pub(crate) fn spl_rate_usable(rate: f64) -> bool {
+    rate.is_sign_positive()
+        && rate.is_normal()
+        && rate < 1_000_000_000_f64
+        && rate > 0.000_000_001_f64
+}
+
 pub const PRICE_RESERVE: f64 = 1.02; // applies for rollups that uses spl token;
                                      // eth_getGasPrice returns calculated_gas_price1 * PRICE_RESERVE;
                                      // signed tx must have tx.gas_price >= calculated_gas_price2;
@@ -57,10 +66,7 @@ impl TxBuilder {
                     .rate()
                     .await?;
 
-                if !rate.is_sign_positive()
-                    || !rate.is_normal()
-                    || !(rate < 1_000_000_000_f64 && rate > 0.000_000_001_f64)
-                {
+                if !spl_rate_usable(rate) {
                     return Err(InvalidSplTokenRate(mint, rate));
                 }
 

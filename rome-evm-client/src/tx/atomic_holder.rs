@@ -35,49 +35,67 @@ impl AtomicTxHolder {
         Self { atomic_tx, transmit_tx, step: Steps::Transmit, }
     }
 
-    fn tx_data(&self) -> Vec<u8> {
-        // Stamped 0 here — restamped in `ixs()` once the holder-surcharged
+    fn tx_data(transmit_tx: &TransmitTx) -> Vec<u8> {
+        // Stamped 0 here — restamped in `execute_batch()` once the holder-surcharged
         // cu is final.
         let mut data = vec![crate::instruction::Instruction::DoTxHolder as u8];
-        data.extend(self.transmit_tx.resource.holder());
-        data.extend(self.transmit_tx.hash.as_bytes());
-        data.extend(self.transmit_tx.chain_id.to_le_bytes());
-        data.append(&mut self.transmit_tx.resource.fee_block(0));
+        data.extend(transmit_tx.resource.holder());
+        data.extend(transmit_tx.hash.as_bytes());
+        data.extend(transmit_tx.chain_id.to_le_bytes());
+        data.append(&mut transmit_tx.resource.fee_block(0));
 
         data
     }
-    fn ixs(&mut self) -> ProgramResult<OwnedAtomicIxBatch> {
-        let data = self.tx_data();
-        let mut emu = self.atomic_tx.emulation.clone().unwrap();
+    /// The execute leg of a holder-routed atomic tx, a pure function of the tx and its
+    /// transmit plan so the route can be composed before anything is sent.
+    fn execute_batch(atomic_tx: &AtomicTx, transmit_tx: &TransmitTx) -> ProgramResult<OwnedAtomicIxBatch> {
+        let data = Self::tx_data(transmit_tx);
+        let mut emu = atomic_tx.emulation.clone().unwrap();
         emu.add_tx_holder(
-            &self.transmit_tx.program_id,
-            self.transmit_tx.chain_id,
-            self.atomic_tx.resource.holder_index(),
-            &self.payer().pubkey(),
+            &transmit_tx.program_id,
+            transmit_tx.chain_id,
+            atomic_tx.resource.holder_index(),
+            &transmit_tx.payer().pubkey(),
         );
 
-        let mut ix = TxBuilder::build_ix(&self.transmit_tx.program_id, &emu, data);
+        let mut ix = TxBuilder::build_ix(&transmit_tx.program_id, &emu, data);
 
         // Holder-routed leg (`DoTxHolder`) runs an on-chain keccak256 over the
         // full RLP that the inline-shape Mollusk measurement (`atomic_tx.cu`)
-        // never saw — add the holder surcharge on top (follow-up fix).
-        let cu = atomic::holder_cu(self.atomic_tx.cu, self.transmit_tx.rlp.len());
+        // never saw — add the holder surcharge on top.
+        let cu = atomic::holder_cu(atomic_tx.cu, transmit_tx.rlp.len());
 
         // Re-stamp with the holder-surcharged cu — single-sourced with the
         // v1 config the batch composes below. DoTxHolder carries NO
         // rlp in ix data (read on-chain from the holder account) — the fee
         // block is TERMINAL, so the field is simply the last 8 bytes.
-        let pri_fee = crate::resources::pri_fee_for(cu, self.atomic_tx.cu_price)?;
+        let pri_fee = crate::resources::pri_fee_for(cu, atomic_tx.cu_price)?;
         let offset = crate::resources::pri_fee_offset_terminal(ix.data.len());
         crate::resources::restamp_pri_fee_at(&mut ix.data, offset, pri_fee);
 
         Ok(OwnedAtomicIxBatch::new_composible_owned(
             ix,
-            self.atomic_tx.ed25519_ix.clone(),
+            atomic_tx.ed25519_ix.clone(),
             cu,
-            self.atomic_tx.heap,
-            self.atomic_tx.cu_price,
+            atomic_tx.heap,
+            atomic_tx.cu_price,
         ))
+    }
+
+    /// Whether the holder route of `atomic_tx` composes: the execute leg (with the holder
+    /// account added) is within the v1 account bound and fits one packet. Nothing is sent.
+    pub(crate) fn composes(atomic_tx: &AtomicTx, chain_id: u64, hash: TxHash) -> bool {
+        let transmit_tx = TransmitTx::new(
+            atomic_tx.program_id,
+            chain_id,
+            atomic_tx.cli.clone(),
+            atomic_tx.resource.clone(),
+            atomic_tx.rlp.clone(),
+            hash,
+        );
+        Self::execute_batch(atomic_tx, &transmit_tx)
+            .and_then(|batch| super::builder::composes_in_one_packet(&batch, &transmit_tx.payer()))
+            .is_ok()
     }
 }
 
@@ -99,7 +117,7 @@ impl AdvanceTx<'_> for AtomicTxHolder {
             }
             Steps::Execute => {
                 self.step = Steps::End;
-                let ix = self.ixs()?;
+                let ix = Self::execute_batch(&self.atomic_tx, &self.transmit_tx)?;
 
                 Ok(IxExecStepBatch::Single(ix, TxVersion::V1))
             }

@@ -54,6 +54,11 @@ pub struct RomeEVMClient {
     /// `emulate`/`emulate_with_storage`/`get_rollups` static helpers are
     /// unmigrated and still call `emulator::*` directly.
     backend: Arc<dyn EmulatorBackend>,
+    /// Serve the `safe` and `finalized` block tags (`finalized_safe_tags`; off by default).
+    finalized_safe_tags: bool,
+    /// `solana_v1_sender_bound_id` (off by default): which EVM tx id the Solana-wallet sends
+    /// and composes return. See `client_state_advance::SenderBoundId`.
+    pub(crate) sender_bound_id: crate::client_state_advance::SenderBoundId,
 }
 
 impl RomeEVMClient {
@@ -121,11 +126,51 @@ impl RomeEVMClient {
             resource_factory_fake,
             track_gas: false,
             backend,
+            finalized_safe_tags: false,
+            sender_bound_id: Default::default(),
         })
+    }
+
+    /// The storage reads and the indexer's progress come from, when the client has one.
+    pub(crate) fn ethereum_block_storage(&self) -> Option<&Arc<dyn EthereumBlockStorage>> {
+        self.ethereum_block_storage.as_ref()
     }
 
     pub fn with_priority_mgr(mut self, mgr: Option<Arc<dyn PriorityFeeMgr>>) -> Self {
         self.tx_builder = self.tx_builder.clone().with_priority_mgr(mgr);
+        self
+    }
+
+    /// Measure CU and heap with a log collector that has no byte limit, so the closing `Heap`
+    /// line is never dropped (`measure_unlimited_log`; off by default).
+    pub fn with_measure_unlimited_log(mut self, on: bool) -> Self {
+        self.tx_builder = self.tx_builder.clone().with_measure_unlimited_log(on);
+        self
+    }
+
+    /// Iterative plans also consolidate legs above the heap headroom line
+    /// (`iterative_consolidate_high_heap`; off by default).
+    pub fn with_iterative_consolidate_high_heap(mut self, on: bool) -> Self {
+        self.tx_builder = self.tx_builder.clone().with_iterative_consolidate_high_heap(on);
+        self
+    }
+
+    /// Return the sender-bound EVM tx id for Solana-wallet txs (`solana_v1_sender_bound_id`,
+    /// with the slot `solana_v1_sender_bound_id_slot` of the chain's indexer; off by default).
+    /// It takes effect only with `on` AND `slot` set AND the latest indexed slot at or past it:
+    /// before that the indexer still stores the old id, and the client returns the old id
+    /// too. Off, or no slot, every send and compose returns `keccak256(0x02 || body)` exactly
+    /// as before.
+    pub fn with_solana_v1_sender_bound_id(mut self, on: bool, slot: Option<u64>) -> Self {
+        self.sender_bound_id = crate::client_state_advance::SenderBoundId::new(on, slot);
+        self
+    }
+
+    /// Serve the `safe` and `finalized` block tags (`finalized_safe_tags`; off by default).
+    /// `safe` is the block `latest` returns; `finalized` is the newest block whose Solana
+    /// slot is finalized, never above `latest`. Off, both tags are refused as before.
+    pub fn with_finalized_safe_tags(mut self, on: bool) -> Self {
+        self.finalized_safe_tags = on;
         self
     }
 
@@ -329,26 +374,10 @@ impl RomeEVMClient {
 
     async fn get_block_number(&self, block_number: BlockId) -> ProgramResult<Option<U64>> {
         match block_number {
-            BlockId::Number(number) => match number {
-                BlockNumber::Latest => {
-                    if let Some(latest) = self
-                        .ethereum_block_storage
-                        .as_ref()
-                        .expect("ethereum_block_storage expected")
-                        .latest_block()
-                        .await?
-                    {
-                        Ok(Some(latest))
-                    } else {
-                        Ok(Some(U64::zero()))
-                    }
-                }
-                BlockNumber::Number(number) => Ok(Some(number)),
-                other => Err(RomeEvmError::Custom(format!(
-                    "Block tag {:?} not supported",
-                    other
-                ))),
-            },
+            BlockId::Number(number) => {
+                let storage = self.ethereum_block_storage.as_deref();
+                resolve_block_tag(storage, number, self.finalized_safe_tags).await
+            }
             BlockId::Hash(hash) => {
                 self.ethereum_block_storage
                     .as_ref()
@@ -773,6 +802,66 @@ fn build_fee_history(
     }
 }
 
+/// The one place a block tag becomes a block number. `safe` and `finalized` are served only
+/// when `finalized_safe_tags` is on; otherwise they, `earliest` and `pending` are refused.
+pub(crate) async fn resolve_block_tag(
+    storage: Option<&dyn EthereumBlockStorage>,
+    tag: BlockNumber,
+    finalized_safe_tags: bool,
+) -> ProgramResult<Option<U64>> {
+    let storage = || storage.expect("ethereum_block_storage expected");
+    match tag {
+        BlockNumber::Number(number) => Ok(Some(number)),
+        BlockNumber::Latest => Ok(Some(storage().latest_block().await?.unwrap_or_default())),
+        BlockNumber::Safe if finalized_safe_tags => {
+            Ok(Some(storage().latest_block().await?.unwrap_or_default()))
+        }
+        BlockNumber::Finalized if finalized_safe_tags => {
+            let latest = storage().latest_block().await?.unwrap_or_default();
+            let finalized = storage().finalized_block().await?.unwrap_or_default();
+            Ok(Some(finalized.min(latest)))
+        }
+        other => Err(RomeEvmError::Custom(format!(
+            "Block tag {:?} not supported",
+            other
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod block_tag_tests {
+    use {super::*, crate::indexer::inmemory::EthereumBlockStorage as Inmemory};
+
+    async fn resolve(tag: BlockNumber, on: bool) -> ProgramResult<Option<U64>> {
+        resolve_block_tag(Some(&Inmemory), tag, on).await
+    }
+
+    /// Setting off: every answer and error text is what it was before the setting existed.
+    #[tokio::test]
+    async fn off_refuses_safe_and_finalized_with_todays_text() {
+        for (tag, name) in [(BlockNumber::Safe, "Safe"), (BlockNumber::Finalized, "Finalized")] {
+            let err = resolve(tag, false).await.unwrap_err();
+            assert_eq!(err.to_string(), RomeEvmError::Custom(format!("Block tag {name} not supported")).to_string());
+        }
+        assert!(resolve(BlockNumber::Earliest, false).await.is_err());
+        assert!(resolve(BlockNumber::Pending, false).await.is_err());
+        assert_eq!(resolve(BlockNumber::Number(U64::from(7u64)), false).await.unwrap(), Some(U64::from(7u64)));
+    }
+
+    /// On, an empty indexer answers block 0 for `latest`, `safe` and `finalized`;
+    /// `earliest` and `pending` stay refused; a number is passed through.
+    #[tokio::test]
+    async fn on_serves_safe_and_finalized_and_keeps_the_rest() {
+        let latest = resolve(BlockNumber::Latest, true).await.unwrap();
+        assert_eq!(resolve(BlockNumber::Safe, true).await.unwrap(), latest);
+        let finalized = resolve(BlockNumber::Finalized, true).await.unwrap().unwrap();
+        assert!(finalized <= latest.unwrap());
+        assert!(resolve(BlockNumber::Earliest, true).await.is_err());
+        assert!(resolve(BlockNumber::Pending, true).await.is_err());
+        assert_eq!(resolve(BlockNumber::Number(U64::from(7u64)), true).await.unwrap(), Some(U64::from(7u64)));
+    }
+}
+
 #[cfg(test)]
 mod fee_history_tests {
     use super::*;
@@ -817,5 +906,261 @@ mod fee_history_tests {
             U256::zero(),
             "saturates instead of underflowing"
         );
+    }
+}
+
+/// The id a Solana-wallet send or compose returns, through a real `RomeEVMClient`: the signing
+/// hash with the setting off, the slot unset or the slot not reached, the sender-bound id once
+/// the storage's latest produced slot is at or past the slot. `send_transaction_ed25519`,
+/// `compose_external_v1` and `compose_external_atomic_v1_with_id` all take their id from
+/// `RomeEVMClient::external_v1_tx_id`, which these tests drive. The crate has no harness that
+/// runs a whole compose or send (they emulate against a Rome program on a Solana RPC), so the
+/// last test pins that the three call sites use that one function.
+#[cfg(test)]
+mod sender_bound_id_client_tests {
+    use {
+        super::*,
+        crate::indexer::{
+            BlockParseResult, BlockType, ProducedBlocks, ProducerParams, ReproduceParams,
+        },
+        async_trait::async_trait,
+        ethers::types::{Log, Transaction},
+        rome_solana::indexers::clock::SolanaClock,
+        solana_client::nonblocking::rpc_client::RpcClient as AsyncRpcClient,
+        solana_sdk::{clock::Slot, hash::Hash},
+        std::{
+            collections::{BTreeMap, HashMap, HashSet},
+            sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
+        tokio::sync::RwLock,
+    };
+
+    /// A storage that only knows the latest produced slot, and counts how often it is asked.
+    struct SlotStorage {
+        max_slot: Option<u64>,
+        asked: AtomicUsize,
+    }
+
+    impl SlotStorage {
+        fn new(max_slot: Option<u64>) -> Arc<Self> {
+            Arc::new(Self {
+                max_slot,
+                asked: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl EthereumBlockStorage for SlotStorage {
+        async fn get_max_slot_produced(&self) -> ProgramResult<Option<Slot>> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            Ok(self.max_slot)
+        }
+        async fn get_pending_blocks(&self) -> ProgramResult<Option<ProducerParams>> {
+            Ok(None)
+        }
+        async fn reproduce_blocks(&self, _: Slot, _: Slot, _: U64) -> ProgramResult<Option<ReproduceParams>> {
+            Ok(None)
+        }
+        async fn register_parse_results(&self, _: BTreeMap<Slot, BlockParseResult>) -> ProgramResult<()> {
+            Ok(())
+        }
+        async fn latest_block(&self) -> ProgramResult<Option<U64>> {
+            Ok(None)
+        }
+        async fn finalized_block(&self) -> ProgramResult<Option<U64>> {
+            Ok(None)
+        }
+        async fn get_block_number(&self, _: &H256) -> ProgramResult<Option<U64>> {
+            Ok(None)
+        }
+        async fn get_block_by_number(&self, _: U64, _: bool) -> ProgramResult<Option<BlockType>> {
+            Ok(None)
+        }
+        async fn blocks_produced(&self, _: &ProducerParams, _: ProducedBlocks) -> ProgramResult<()> {
+            Ok(())
+        }
+        async fn retain_from_slot(&self, _: Slot) -> ProgramResult<()> {
+            Ok(())
+        }
+        async fn get_transaction_receipt(&self, _: &H256) -> ProgramResult<Option<TransactionReceipt>> {
+            Ok(None)
+        }
+        async fn get_transaction(&self, _: &H256) -> ProgramResult<Option<Transaction>> {
+            Ok(None)
+        }
+        async fn get_sol_sigs_for_evm_tx(&self, _: &H256) -> ProgramResult<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn get_slot_for_eth_block(&self, _: U64) -> ProgramResult<Option<Slot>> {
+            Ok(None)
+        }
+        async fn clean_from_slot(&self, _: Slot) -> ProgramResult<()> {
+            Ok(())
+        }
+        async fn get_logs(&self, _: U64, _: U64, _: &[Address], _: &[Option<Vec<H256>>]) -> ProgramResult<Vec<Log>> {
+            Ok(vec![])
+        }
+        async fn get_block_tx_count_by_number(&self, _: U64) -> ProgramResult<Option<U64>> {
+            Ok(None)
+        }
+        async fn get_block_tx_count_by_hash(&self, _: &H256) -> ProgramResult<Option<U64>> {
+            Ok(None)
+        }
+        async fn get_tx_by_block_number_and_index(&self, _: U64, _: U64) -> ProgramResult<Option<Transaction>> {
+            Ok(None)
+        }
+        async fn get_tx_by_block_hash_and_index(&self, _: &H256, _: U64) -> ProgramResult<Option<Transaction>> {
+            Ok(None)
+        }
+        async fn get_block_receipts(&self, _: U64) -> ProgramResult<Option<Vec<TransactionReceipt>>> {
+            Ok(None)
+        }
+        async fn get_tx_count_at_block(&self, _: &Address, _: U64) -> ProgramResult<U64> {
+            Ok(U64::zero())
+        }
+    }
+
+    /// A client over a mock Solana RPC and the given storage; nothing is sent or emulated.
+    fn client(storage: Option<Arc<SlotStorage>>) -> RomeEVMClient {
+        let rpc: Arc<dyn SolanaRpcClient> = Arc::new(AsyncRpcClient::new_mock("succeeds".to_string()));
+        let program_id = Pubkey::new_unique();
+        let tx_builder = TxBuilder {
+            chain_id: 1001,
+            program_id,
+            rpc_client: rpc.clone(),
+            token: Arc::new(RwLock::new(None)),
+            gas_price_mul: 1.0,
+            price_mgr: None,
+            priority_mgr: None,
+            rome_wallets: HashSet::new(),
+            store: HashMap::new(),
+            upgradeable_elf: HashMap::new(),
+            consolidate_high_heap: false,
+            measure_unlimited_log: false,
+        };
+        let clock = SolanaClock {
+            slot: Arc::new(AtomicU64::new(0)),
+            blockhash: Arc::new(RwLock::new(Hash::default())),
+        };
+        let solana = SolanaTower::new(rpc.clone(), clock);
+        let backend = build_backend(1001, &tx_builder, &solana).expect("backend");
+        RomeEVMClient {
+            ethereum_block_storage: storage.map(|s| s as Arc<dyn EthereumBlockStorage>),
+            tx_builder,
+            solana,
+            genesis_timestamp: U256::zero(),
+            resource_factory: ResourceFactory::from_payers(vec![]),
+            resource_factory_fake: ResourceFactory::from_payers(vec![]),
+            track_gas: false,
+            backend,
+            finalized_safe_tags: false,
+            sender_bound_id: Default::default(),
+        }
+    }
+
+    fn vector() -> (TxHash, Pubkey) {
+        (TxHash::from([0x11; 32]), Pubkey::new_from_array([0x22; 32]))
+    }
+
+    fn bound() -> TxHash {
+        let (hash, wallet) = vector();
+        crate::indexer::parsers::unsigned_tx::solana_v1_tx_id(&hash, &wallet)
+    }
+
+    async fn id(client: &RomeEVMClient) -> TxHash {
+        let (hash, wallet) = vector();
+        client.external_v1_tx_id(hash, &wallet).await
+    }
+
+    /// Off by default, and with the setting off or the slot unset the storage is never asked.
+    #[tokio::test]
+    async fn off_or_no_slot_returns_the_signing_hash_and_asks_nothing() {
+        let (hash, _) = vector();
+        let storage = SlotStorage::new(Some(1_000_000));
+        assert_eq!(id(&client(Some(storage.clone()))).await, hash, "default");
+        assert_eq!(
+            id(&client(Some(storage.clone())).with_solana_v1_sender_bound_id(false, Some(100))).await,
+            hash,
+            "off, slot set"
+        );
+        assert_eq!(
+            id(&client(Some(storage.clone())).with_solana_v1_sender_bound_id(true, None)).await,
+            hash,
+            "on, N not set"
+        );
+        assert_eq!(storage.asked.load(Ordering::Relaxed), 0);
+    }
+
+    /// On with N set: the signing hash until the latest produced slot reaches N (nothing
+    /// produced, one short), the bound id at N and above.
+    #[tokio::test]
+    async fn on_returns_the_bound_id_only_once_n_is_reached() {
+        let (hash, _) = vector();
+        for (latest, expected) in [
+            (None, hash),
+            (Some(99), hash),
+            (Some(100), bound()),
+            (Some(5_000), bound()),
+        ] {
+            let c = client(Some(SlotStorage::new(latest))).with_solana_v1_sender_bound_id(true, Some(100));
+            assert_eq!(id(&c).await, expected, "latest produced slot {latest:?}");
+        }
+        assert_ne!(bound(), hash);
+    }
+
+    /// A client without a storage cannot tell whether N is reached: the signing hash.
+    #[tokio::test]
+    async fn on_without_a_storage_returns_the_signing_hash() {
+        let (hash, _) = vector();
+        let c = client(None).with_solana_v1_sender_bound_id(true, Some(100));
+        assert_eq!(id(&c).await, hash);
+    }
+
+    /// The signing hash is what the wallet signs; the bound id includes the wallet.
+    #[tokio::test]
+    async fn two_wallets_with_one_body_get_two_ids_once_on() {
+        let (hash, wallet_a) = vector();
+        let wallet_b = Pubkey::new_from_array([0x33; 32]);
+        let c = client(Some(SlotStorage::new(Some(100)))).with_solana_v1_sender_bound_id(true, Some(100));
+        let (a, b) = (c.external_v1_tx_id(hash, &wallet_a).await, c.external_v1_tx_id(hash, &wallet_b).await);
+        assert_ne!(a, b);
+        assert_ne!(a, hash);
+        assert_ne!(b, hash);
+    }
+
+    /// Wiring guard: a whole compose or send needs a Rome program and a Solana RPC to emulate
+    /// against, which this crate has no harness for, so pin the source: each of the three entry
+    /// points takes the id it returns from `external_v1_tx_id`, and the Solana-wallet send keeps
+    /// the plain signing hash for the non-wallet path.
+    #[test]
+    fn the_three_entry_points_take_their_id_from_external_v1_tx_id() {
+        let src = include_str!("client_state_advance.rs");
+        let body = |signature: &str| -> &str {
+            let start = src.find(signature).unwrap_or_else(|| panic!("{signature} not found"));
+            let rest = &src[start + signature.len()..];
+            // The next method of the impl block starts at four spaces of indent.
+            let end = ["\n    pub fn ", "\n    pub async fn ", "\n    async fn ", "\n    fn "]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+
+        let compose = body("pub async fn compose_external_v1(");
+        assert!(compose.contains("self.external_v1_tx_id(signing_hash, &payer).await"));
+        assert!(compose.contains("Ok((hash, vec![transaction]))"));
+        assert!(compose.contains("Ok((hash, transactions))"));
+
+        let atomic = body("pub async fn compose_external_atomic_v1_with_id(");
+        assert!(atomic.contains("self.external_v1_tx_id(signing_hash, &payer).await"));
+        assert!(atomic.contains("Ok((id, transaction))"));
+
+        let send = body("pub async fn send_transaction_ed25519(");
+        assert!(send.contains("Some((wallet, _)) => self.external_v1_tx_id(hash, wallet).await"));
+        assert!(send.contains("None => hash"));
+        assert!(send.contains("Ok(()) => Ok(id)"));
+        assert!(send.contains(".map(|()| id)"));
     }
 }

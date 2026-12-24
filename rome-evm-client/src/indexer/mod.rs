@@ -42,9 +42,15 @@ use {
 #[cfg(test)]
 pub mod test {
     use {
-        crate::indexer::parsers::{
-            block_parser::{GasReport, TxResult},
-            log_parser::ExitReason,
+        crate::{
+            error::ProgramResult,
+            indexer::{
+                parsers::{
+                    block_parser::{GasReport, TxResult},
+                    log_parser::ExitReason,
+                },
+                SolanaBlockStorage,
+            },
         },
         ethers::{
             core::k256::ecdsa::SigningKey,
@@ -53,7 +59,141 @@ pub mod test {
             types::{Address, Bytes, NameOrAddress, Transaction, TransactionRequest, U256, U64},
         },
         rand::{random, thread_rng},
+        solana_sdk::clock::Slot,
+        solana_transaction_status::UiConfirmedBlock,
+        std::{
+            collections::BTreeMap,
+            sync::{Arc, Mutex},
+        },
     };
+
+    /// A `SolanaBlockStorage` double that records what it is asked to do, in order, into
+    /// `events`, and keeps the not-yet-Finalized blocks of one fork in `unfinalized` the way
+    /// the Postgres storage does: `mark_finalized` removes the slots it is given,
+    /// `set_finalized_slot` empties it, `update_finalized_blocks` and `replace_finalized_blocks` remove the slots they replace.
+    pub struct ScriptedStorage {
+        pub events: Arc<Mutex<Vec<String>>>,
+        pub unfinalized: Mutex<BTreeMap<Slot, UiConfirmedBlock>>,
+        pub last_slot: Option<Slot>,
+        pub queried: Mutex<Vec<Slot>>,
+        /// Makes `replace_finalized_blocks_removing` fail, as a database that is down would.
+        pub fail_replace: std::sync::atomic::AtomicBool,
+    }
+
+    impl ScriptedStorage {
+        fn log(&self, event: String) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SolanaBlockStorage for ScriptedStorage {
+        async fn store_blocks(
+            &self,
+            blocks: BTreeMap<Slot, Arc<UiConfirmedBlock>>,
+            finalized_slot: Slot,
+        ) -> ProgramResult<()> {
+            let first = blocks.keys().next().unwrap();
+            let last = blocks.keys().next_back().unwrap();
+            self.log(format!("store:{first}..{last} finalized={finalized_slot}"));
+            Ok(())
+        }
+
+        async fn update_finalized_blocks(
+            &self,
+            blocks: BTreeMap<Slot, Arc<UiConfirmedBlock>>,
+        ) -> ProgramResult<()> {
+            if !blocks.is_empty() {
+                self.log(format!("replace:{:?}", blocks.keys().collect::<Vec<_>>()));
+                let mut unfinalized = self.unfinalized.lock().unwrap();
+                blocks.keys().for_each(|slot| {
+                    unfinalized.remove(slot);
+                });
+            }
+            Ok(())
+        }
+
+        async fn replace_finalized_blocks(
+            &self,
+            blocks: BTreeMap<Slot, Arc<UiConfirmedBlock>>,
+        ) -> ProgramResult<()> {
+            if !blocks.is_empty() {
+                self.log(format!(
+                    "replace_finalized:{:?}",
+                    blocks.keys().collect::<Vec<_>>()
+                ));
+                let mut unfinalized = self.unfinalized.lock().unwrap();
+                blocks.keys().for_each(|slot| {
+                    unfinalized.remove(slot);
+                });
+            }
+            Ok(())
+        }
+
+        async fn replace_finalized_blocks_removing(
+            &self,
+            blocks: BTreeMap<Slot, Arc<UiConfirmedBlock>>,
+            removed: &[Slot],
+        ) -> ProgramResult<()> {
+            if self.fail_replace.load(std::sync::atomic::Ordering::SeqCst) {
+                self.log("replace_failed".to_string());
+                return Err(crate::error::RomeEvmError::Custom("db down".to_string()));
+            }
+            if removed.is_empty() {
+                return self.replace_finalized_blocks(blocks).await;
+            }
+            self.log(format!(
+                "replace_finalized:{:?} remove:{removed:?}",
+                blocks.keys().collect::<Vec<_>>()
+            ));
+            let mut unfinalized = self.unfinalized.lock().unwrap();
+            blocks
+                .keys()
+                .chain(removed.iter())
+                .for_each(|slot| {
+                    unfinalized.remove(slot);
+                });
+            Ok(())
+        }
+
+        async fn get_block(&self, slot: Slot) -> ProgramResult<Option<Arc<UiConfirmedBlock>>> {
+            self.queried.lock().unwrap().push(slot);
+            Ok(None)
+        }
+
+        async fn retain_from_slot(&self, _from_slot: Slot) -> ProgramResult<()> {
+            Ok(())
+        }
+
+        async fn get_last_slot(&self) -> ProgramResult<Option<Slot>> {
+            Ok(self.last_slot)
+        }
+
+        async fn set_finalized_slot(
+            &self,
+            _slot: Slot,
+        ) -> ProgramResult<BTreeMap<Slot, UiConfirmedBlock>> {
+            self.log("set_finalized".to_string());
+            Ok(std::mem::take(&mut *self.unfinalized.lock().unwrap()))
+        }
+
+        async fn get_unfinalized_blocks(
+            &self,
+            _slot: Slot,
+        ) -> ProgramResult<BTreeMap<Slot, UiConfirmedBlock>> {
+            self.log("read".to_string());
+            Ok(self.unfinalized.lock().unwrap().clone())
+        }
+
+        async fn mark_finalized(&self, slots: &[Slot]) -> ProgramResult<()> {
+            self.log(format!("mark:{slots:?}"));
+            let mut unfinalized = self.unfinalized.lock().unwrap();
+            slots.iter().for_each(|slot| {
+                unfinalized.remove(slot);
+            });
+            Ok(())
+        }
+    }
 
     pub fn create_wallet() -> Wallet<SigningKey> {
         Wallet::new(&mut thread_rng())

@@ -1,13 +1,13 @@
 //! rome-sdk's mirror of the `emulator-rpc` JSON-RPC wire types.
 //!
-//! Source of truth: the wire types of the standalone emulator RPC service
-//! (`emulator/api/src/wire.rs`). Every `pub struct` / `pub enum` there has an identical definition
+//! Source of truth: the wire types of the standalone emulator RPC service.
+//! Every `pub struct` / `pub enum` there has an identical definition
 //! here — same field names, same types, same `#[serde(...)]` attributes, so
 //! serialization round-trips byte-for-byte across the RPC boundary.
 //!
 //! rome-sdk only *decodes* these types (it's an RPC client, not the server),
 //! so the encode-direction `From<domain-type> for *Wire` conversions that
-//! live server-side in the emulator repo (`From<Emulation> for EmulationWire`,
+//! live server-side in the emulator service (`From<Emulation> for EmulationWire`,
 //! `From<RomeAccount> for RomeAccountWire`, `From<Item> for ItemWire`,
 //! `From<ExitReason> for ExitReasonWire`, `From<Vm> for VmWire`,
 //! `From<Flow> for FlowWire`, `From<U256> for U256Wire`) are intentionally
@@ -222,8 +222,8 @@ pub struct RollupInfo {
 pub struct U256Wire(#[serde(with = "base64_bytes")] pub Vec<u8>);
 
 /// Serde-friendly projection of `emulator::Emulation` — hand-mirrors its
-/// shape with wire-safe sub-types. See `emulator/api/src/wire.rs` for the
-/// server-side `From<Emulation>` conversion (not mirrored here — decode-only).
+/// shape with wire-safe sub-types. The `From<Emulation>` conversion is
+/// server-side (not mirrored here — decode-only).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmulationWire {
     pub accounts: Vec<(Base58Pubkey, ItemWire)>,

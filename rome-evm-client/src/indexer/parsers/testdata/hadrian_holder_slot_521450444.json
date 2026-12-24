@@ -1,0 +1,107 @@
+{
+ "_note": "Hadrian (Rome chain 200010, devnet, program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf) Solana tx, shape holder: DoTxHolder / DoTxHolderIterative instruction. Raw getTransaction result (encoding base64, maxSupportedTransactionVersion 1, commitment confirmed). Fixture for rome_program_logs_only: parsed with the setting off and on, the results must be equal.",
+ "signature": "434LVTGFz2SyDE5fNdnDdYZzbVuHENQEQaZJW6DR7tDxnLe5WrZSMtQxY53wbE4H48JArExTg38NUveEc445tNMo",
+ "result": {
+  "transaction": [
+   "gQEAAx8AAACFBD/SytCLq/Tdor4vrQcwxAdF19VqfKByJsd64qGrYAEJ/PL3kn5FH5h1fCbPI3nOAHN7WWbfnNUDyGoXtf+U/WgUWtPhOtWBJ2aqFrAVfD1n6Kkw4pdbb71imTB4PMX5TShP2JUgUnYG8sl2+wObp01BdeDhl1kw9TgCK7pzugRVVWKMAF8Lwqro5z+7e5fqz2hinM2mXngyrQ40trxOVdFoe7Jt0BVBi2oKsl3Naw2/D9kEDvCASjtSBq3FcIpVu+c7x/nYyR1tr4JSkie5mlZTU7mW2IIavW7e2c8CNS4OAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP1Tyi7SnirQl7w/RvXDJESQFmjgVDOV2XUvK2Ra2LD4vP/uJYOw0s5UPF2KtRvE1Fz+mqsXAzwJy4aEU2z4gAQAAAAAAAAAvkAIAAAAABACUAAAHCE4ABgECCAMEBQADDwAAAAAAAADqzOmlXX7F387zBWBcY3q7Us4WBVjML4vnAPR0HdRZRUoNAwAAAAAAAagDq+5PrxecmXY10+btlGKTl9qRAQAAAAAAAACX00g1lX38FkZGCyS+EqLXWo2vM6JLUBi45lxaapdHntElH16/lay8QvJ/HoojExLkh0s3eyoBf9GLSRh4ArEC",
+   "base64"
+  ],
+  "meta": {
+   "err": null,
+   "status": {
+    "Ok": null
+   },
+   "fee": 5001,
+   "preBalances": [
+    3397451752,
+    0,
+    1475520,
+    8180240,
+    323367400,
+    1475520,
+    1,
+    1141440,
+    2296800
+   ],
+   "postBalances": [
+    3376568031,
+    20873720,
+    1475520,
+    8185240,
+    323367400,
+    1475520,
+    1,
+    1141440,
+    2296800
+   ],
+   "innerInstructions": [
+    {
+     "index": 0,
+     "instructions": [
+      {
+       "programIdIndex": 6,
+       "accounts": [
+        0,
+        1
+       ],
+       "data": "11119EVdV7CHmjaq98dz5QV9XXdmMyxTaAzdsN754iD5s9WUaKF48TQG1cnsqTLiSjAGCj",
+       "stackHeight": 2
+      },
+      {
+       "programIdIndex": 6,
+       "accounts": [
+        0,
+        1
+       ],
+       "data": "3Bxs44tDYrAtrrbq",
+       "stackHeight": 2
+      },
+      {
+       "programIdIndex": 6,
+       "accounts": [
+        0,
+        3
+       ],
+       "data": "3Bxs4PckVVt51W8w",
+       "stackHeight": 2
+      }
+     ]
+    }
+   ],
+   "logMessages": [
+    "Program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf invoke [1]",
+    "Program log: Instruction: Atomic transaction from holder",
+    "Program data: Q0hBSU5fSUQ= Sg0DAAAAAAA=",
+    "Program log: Commit",
+    "Program 11111111111111111111111111111111 invoke [2]",
+    "Program 11111111111111111111111111111111 success",
+    "Program 11111111111111111111111111111111 invoke [2]",
+    "Program 11111111111111111111111111111111 success",
+    "Program data: RVhJVF9SRUFTT04= AA== EQAAAAAAAAA= U3VjY2VlZChSZXR1cm5lZCk= ",
+    "Program data: U0xPVA== zLMUHwAAAAA=",
+    "Program data: VElNRVNUQU1Q KaX1agAAAAA=",
+    "Program data: R0FTX1JFQ0lQSUVOVA== qAOr7k+vF5yZdjXT5u2UYpOX2pE=",
+    "Program data: R0FTX1ZBTFVF AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE+0Bk=",
+    "Program data: R0FTX1BSSUNF AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGRAJ2PU=",
+    "Program 11111111111111111111111111111111 invoke [2]",
+    "Program 11111111111111111111111111111111 success",
+    "Program log: Heap 27576",
+    "Program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf consumed 153004 of 167983 compute units",
+    "Program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf success"
+   ],
+   "preTokenBalances": [],
+   "postTokenBalances": [],
+   "rewards": [],
+   "loadedAddresses": {
+    "writable": [],
+    "readonly": []
+   },
+   "computeUnitsConsumed": 153012,
+   "costUnits": 156039
+  },
+  "version": 1,
+  "slot": 521450444,
+  "transactionIndex": 11,
+  "blockTime": 1794483498
+ }
+}

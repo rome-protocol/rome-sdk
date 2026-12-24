@@ -34,6 +34,9 @@ pub struct RollupIndexer {
     ethereum_block_storage: Arc<dyn EthereumBlockStorage>,
     block_producer: Option<Arc<dyn BlockProducer>>,
     max_slot_history: Option<Slot>,
+    index_head_slot: bool,
+    replace_lock: Option<Arc<RwLock<()>>>,
+    reorg_cursor_never_forward: bool,
 }
 
 impl RollupIndexer {
@@ -51,7 +54,54 @@ impl RollupIndexer {
             ethereum_block_storage,
             block_producer,
             max_slot_history,
+            index_head_slot: false,
+            replace_lock: None,
+            reorg_cursor_never_forward: false,
         }
+    }
+
+    /// The block parser's `index_cpi_rome_calls` setting, read once at start, when nothing
+    /// holds the parser's lock. `None` when the lock could not be taken (it says so): the
+    /// setting is unknown, and callers must not read that as off.
+    pub fn index_cpi_rome_calls(&self) -> Option<bool> {
+        match self.block_parser.try_read() {
+            Ok(parser) => Some(parser.index_cpi_rome_calls()),
+            Err(_) => {
+                tracing::error!(
+                    "block parser is locked at start: cannot read block_parser.index_cpi_rome_calls"
+                );
+                None
+            }
+        }
+    }
+
+    /// Off by default. When on, the parser parses through the newest stored Solana slot. By
+    /// default it stops one slot short (`[from_slot, last stored slot)`) and parses the newest
+    /// slot only once a newer one is stored.
+    pub fn with_index_head_slot(mut self, index_head_slot: bool) -> Self {
+        self.index_head_slot = index_head_slot;
+        self
+    }
+
+    /// Off by default. When on, a reorg event moves the cursor to `min(event slot, slot the pass
+    /// stopped at)`, never forward. The replace guard already does this. Off: the cursor goes to
+    /// the event's slot, as before.
+    pub fn with_reorg_cursor_never_forward(mut self, on: bool) -> Self {
+        self.reorg_cursor_never_forward = on;
+        self
+    }
+
+    /// Off by default. The replace path of the block loader's `finalize_after_recheck`
+    /// deletes Rome blocks inside the loader's transaction and sends the reorg event after it.
+    /// With the loader's `replace_lock` given here (`StandaloneIndexer` does it when the setting
+    /// is on), a parsed batch is published under the read side of the lock, and not at all
+    /// while a reorg event is waiting: the loop takes the event first, cleans and parses again
+    /// from the replaced slot. So no batch parsed from an old block is published after its
+    /// replacement, and the restart cursor never jumps over the deleted range. Off: publishing
+    /// is exactly as before.
+    pub fn with_replace_guard(mut self, replace_lock: Arc<RwLock<()>>) -> Self {
+        self.replace_lock = Some(replace_lock);
+        self
     }
 
     pub fn ethereum_block_storage(&self) -> Arc<dyn EthereumBlockStorage> {
@@ -283,7 +333,15 @@ impl RollupIndexer {
                     self.ethereum_block_storage
                         .clean_from_slot(reorg_slot)
                         .await?;
-                    Ok(reorg_slot)
+                    // With the replace guard a skipped batch may start below the replaced
+                    // slot: never move forward past what was not published.
+                    Ok(
+                        if self.replace_lock.is_some() || self.reorg_cursor_never_forward {
+                            reorg_slot.min(from_slot)
+                        } else {
+                            reorg_slot
+                        },
+                    )
                 }
                 Err(err) => match err {
                     TryRecvError::Empty => {
@@ -292,6 +350,7 @@ impl RollupIndexer {
                             interval,
                             batch_size,
                             cancellation_token.clone(),
+                            &reorg_event_rx,
                         )
                         .await
                     }
@@ -317,15 +376,23 @@ impl RollupIndexer {
         Ok(())
     }
 
-    #[tracing::instrument(name = "rollup_indexer::restore_or_produce_until_in_sync", skip(self), fields(from_slot = ?from_slot, batch_size = ?batch_size))]
-    async fn restore_or_produce_until_in_sync(
+    #[tracing::instrument(name = "rollup_indexer::restore_or_produce_until_in_sync", skip(self, reorg_event_rx), fields(from_slot = ?from_slot, batch_size = ?batch_size))]
+    pub(crate) async fn restore_or_produce_until_in_sync(
         &self,
         from_slot: Slot,
         interval: Duration,
         batch_size: Slot,
         cancellation_token: CancellationToken,
+        reorg_event_rx: &UnboundedReceiver<Slot>,
     ) -> ProgramResult<Slot> {
-        Ok(match self.solana_block_storage.get_last_slot().await {
+        // The parser stops one slot short of the newest stored slot, which then waits for a
+        // newer one (`[from_slot, last stored slot)`); `index_head_slot` parses through it.
+        let to_slot = self
+            .solana_block_storage
+            .get_last_slot()
+            .await
+            .map(|last| last.map(|last| last + Slot::from(self.index_head_slot)));
+        Ok(match to_slot {
             Ok(Some(to_slot)) if from_slot < to_slot => {
                 let mut current_slot = from_slot;
                 while current_slot < to_slot {
@@ -333,9 +400,29 @@ impl RollupIndexer {
                         .parse_blocks_batch(current_slot, to_slot, batch_size)
                         .await?;
 
-                    self.ethereum_block_storage
-                        .register_parse_results(parse_results)
-                        .await?;
+                    // With the replace guard: publish under the read lock, and not while a
+                    // reorg event waits (see `with_replace_guard`). The batch is dropped and
+                    // parsed again from the replaced slot after the event.
+                    let published = {
+                        let _reading = match &self.replace_lock {
+                            Some(lock) => Some(lock.read().await),
+                            None => None,
+                        };
+                        if self.replace_lock.is_some() && !reorg_event_rx.is_empty() {
+                            tracing::warn!(
+                                "Reorg event pending, not publishing slots from {current_slot}"
+                            );
+                            false
+                        } else {
+                            self.ethereum_block_storage
+                                .register_parse_results(parse_results)
+                                .await?;
+                            true
+                        }
+                    };
+                    if !published {
+                        return Ok(current_slot);
+                    }
 
                     self.restore_or_produce_blocks(
                         interval,
@@ -583,5 +670,221 @@ impl RollupIndexer {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::indexer::{
+            inmemory,
+            parsers::block_parser::{BlockParseMode, BlockParser},
+            test::ScriptedStorage,
+        },
+        solana_sdk::pubkey::Pubkey,
+        std::sync::Mutex,
+    };
+
+    const LAST_STORED: Slot = 500;
+
+    /// A rollup indexer over a Solana block storage whose newest stored slot is `LAST_STORED`
+    /// and which has no blocks (so parsing a slot only records that it was asked for).
+    fn indexer(index_head_slot: bool) -> (RollupIndexer, Arc<ScriptedStorage>) {
+        let storage = Arc::new(ScriptedStorage {
+            events: Arc::new(Mutex::new(Vec::new())),
+            unfinalized: Mutex::new(BTreeMap::new()),
+            last_slot: Some(LAST_STORED),
+            queried: Mutex::new(Vec::new()),
+            fail_replace: Default::default(),
+        });
+        let block_parser = Arc::new(RwLock::new(BlockParser {
+            solana_block_storage: storage.clone(),
+            program_id: Pubkey::new_unique(),
+            chain_id: 1,
+            parse_mode: BlockParseMode::SingleState,
+            enable_deposit_slot: None,
+            settle_deposit_synthesis: None,
+            per_instruction_tx_result: false,
+            index_cpi_rome_calls: false,
+            rome_program_logs_only: false,
+            reject_truncated_logs: false,
+            solana_v1_sender_bound_id_slot: None,
+        }));
+        let indexer = RollupIndexer::new(
+            block_parser,
+            storage.clone(),
+            Arc::new(inmemory::EthereumBlockStorage),
+            None,
+            None,
+        )
+        .with_index_head_slot(index_head_slot);
+        (indexer, storage)
+    }
+
+    /// Off: the parser stops one slot short of the newest stored slot. On: it parses that slot
+    /// in the same pass, and the next pass starts after it.
+    #[tokio::test]
+    async fn index_head_slot_parses_the_newest_stored_slot_in_the_same_pass() {
+        let from_slot = 400;
+        for (on, parsed_through) in [(false, LAST_STORED - 1), (true, LAST_STORED)] {
+            let (indexer, storage) = indexer(on);
+            let (_reorg_tx, reorg_rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let next = indexer
+                .restore_or_produce_until_in_sync(
+                    from_slot,
+                    Duration::ZERO,
+                    BATCH_SIZE as Slot,
+                    CancellationToken::new(),
+                    &reorg_rx,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(next, parsed_through + 1);
+            assert_eq!(
+                *storage.queried.lock().unwrap(),
+                (from_slot..=parsed_through).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// On, with everything through the newest stored slot parsed: nothing is parsed again.
+    #[tokio::test]
+    async fn index_head_slot_idles_once_the_newest_stored_slot_is_parsed() {
+        let (indexer, storage) = indexer(true);
+        let (_reorg_tx, reorg_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let next = indexer
+            .restore_or_produce_until_in_sync(
+                LAST_STORED + 1,
+                Duration::ZERO,
+                BATCH_SIZE as Slot,
+                CancellationToken::new(),
+                &reorg_rx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(next, LAST_STORED + 1);
+        assert!(storage.queried.lock().unwrap().is_empty());
+    }
+
+    /// With the replace guard, a batch is not published while a reorg event waits: the pass
+    /// returns to the batch start so that the loop takes the event first. No event: published.
+    #[tokio::test]
+    async fn replace_guard_publishes_nothing_while_a_reorg_event_waits() {
+        let from_slot = 400;
+        for (event, expected) in [(false, LAST_STORED), (true, from_slot)] {
+            let (indexer, _storage) = indexer(false);
+            let indexer = indexer.with_replace_guard(Arc::new(RwLock::new(())));
+            let (reorg_tx, reorg_rx) = tokio::sync::mpsc::unbounded_channel();
+            if event {
+                reorg_tx.send(450).unwrap();
+            }
+
+            let next = indexer
+                .restore_or_produce_until_in_sync(
+                    from_slot,
+                    Duration::ZERO,
+                    BATCH_SIZE as Slot,
+                    CancellationToken::new(),
+                    &reorg_rx,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(next, expected, "event waiting: {event}");
+        }
+    }
+
+    /// The cursor after a reorg event never moves forward past a batch that was not published:
+    /// the event names slot 450, the pass stopped at 400, and the loop goes on from 400. Off, it
+    /// goes to the event's slot, as before.
+    #[tokio::test]
+    async fn reorg_event_with_the_replace_guard_never_moves_the_cursor_forward() {
+        for (guard, expected) in [(true, 400), (false, 450)] {
+            let (indexer, _storage) = indexer(false);
+            let indexer = if guard {
+                indexer.with_replace_guard(Arc::new(RwLock::new(())))
+            } else {
+                indexer
+            };
+            let (reorg_tx, reorg_rx) = tokio::sync::mpsc::unbounded_channel();
+            reorg_tx.send(450).unwrap();
+            drop(reorg_tx);
+            let (progress_tx, progress_rx) = watch::channel(0);
+
+            indexer
+                .run(
+                    400,
+                    Duration::ZERO,
+                    BATCH_SIZE as Slot,
+                    reorg_rx,
+                    Some(progress_tx),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(*progress_rx.borrow(), expected, "guard: {guard}");
+        }
+    }
+
+    /// `reorg_cursor_never_forward` alone (no replace guard) gives the same cursor as the guard;
+    /// off, the cursor still jumps to the event's slot.
+    #[tokio::test]
+    async fn reorg_cursor_never_forward_setting_keeps_the_cursor_at_the_pass_start() {
+        for (on, expected) in [(true, 400), (false, 450)] {
+            let (indexer, _storage) = indexer(false);
+            let indexer = indexer.with_reorg_cursor_never_forward(on);
+            let (reorg_tx, reorg_rx) = tokio::sync::mpsc::unbounded_channel();
+            reorg_tx.send(450).unwrap();
+            drop(reorg_tx);
+            let (progress_tx, progress_rx) = watch::channel(0);
+
+            indexer
+                .run(
+                    400,
+                    Duration::ZERO,
+                    BATCH_SIZE as Slot,
+                    reorg_rx,
+                    Some(progress_tx),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(*progress_rx.borrow(), expected, "setting: {on}");
+        }
+    }
+
+    /// With the replace guard, publishing waits for a replacement that holds the write lock,
+    /// and goes on when it is released.
+    #[tokio::test]
+    async fn replace_guard_publish_waits_for_a_replacement_in_progress() {
+        let lock = Arc::new(RwLock::new(()));
+        let (indexer, _storage) = indexer(false);
+        let indexer = indexer.with_replace_guard(lock.clone());
+        let (_reorg_tx, reorg_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let replacing = lock.write().await;
+        let pass = indexer.restore_or_produce_until_in_sync(
+            400,
+            Duration::ZERO,
+            BATCH_SIZE as Slot,
+            CancellationToken::new(),
+            &reorg_rx,
+        );
+        tokio::pin!(pass);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut pass)
+                .await
+                .is_err(),
+            "the publish must wait while the replacement holds the write lock"
+        );
+        drop(replacing);
+        assert_eq!(pass.await.unwrap(), LAST_STORED);
     }
 }

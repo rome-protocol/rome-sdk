@@ -5,9 +5,9 @@ use {
         indexer::{
             self,
             origination::Origination,
-            parsers::{FinalizedTx, SolLeg},
+            parsers::{sort_legs_in_execution_order, FinalizedTx, SolLeg},
             pending_blocks::PendingBlocks,
-            pg_storage::{types::ReceiptParams, PgPool},
+            pg_storage::{types::ReceiptParams, PgPool, ReadAdmission},
             produced_blocks::ProducedBlocks,
             BlockParseResult, TxResult,
         },
@@ -36,11 +36,137 @@ pub const GET_LOGS_MAX_TX_ROWS: usize = 50_000;
 
 pub struct TransactionStorage {
     pool: Arc<PgPool>,
+    /// `pg_reads_off_workers`: run each read on the blocking pool (off by default).
+    pg_reads_off_workers: bool,
+    /// `get_logs_index_bounds`: call the index-bounds `eth_getLogs` SQL function
+    /// instead of the old one (off by default).
+    get_logs_index_bounds: bool,
+    /// `pg_read_max_in_flight` / `pg_read_max_wait_ms`: bounded admission for reads
+    /// (off by default). See `pg_storage::ReadAdmission`.
+    admission: Option<Arc<ReadAdmission>>,
+    /// `get_logs_max_logs`: most matching logs one `get_logs` may return (off by default).
+    get_logs_max_logs: Option<usize>,
+    /// `get_logs_max_response_bytes`: most estimated response bytes of matching logs one
+    /// `get_logs` may return (off by default).
+    get_logs_max_response_bytes: Option<usize>,
+    /// `receipt_log_index_fix`: a receipt's `logIndex` is the block-wide index of the log,
+    /// as `eth_getLogs` gives it (off by default; see `new_receipt`).
+    receipt_log_index_fix: bool,
+    /// `one_leg_per_evm_tx`: every EVM tx of a Solana tx gets its own `evm_tx_sol_tx` row
+    /// (off by default; see `legs_to_write`).
+    one_leg_per_evm_tx: bool,
+    /// `solana_v1_old_id_lookup`: a tx or receipt lookup that finds nothing by its id also
+    /// tries the id as the old id (the signing hash) of a Solana-wallet tx stored under a
+    /// sender-bound id (off by default; see `get_transaction_v1_alias`).
+    solana_v1_old_id_lookup: bool,
+}
+
+/// Estimated size of one log in the JSON-RPC response, in bytes: the fixed fields and
+/// keys (about 420), 69 per topic (`"0x"` + 64 hex + quotes and comma) and two hex
+/// characters per data byte. An estimate for a response bound, slightly on the high
+/// side, not an exact length.
+pub(crate) fn estimated_log_response_bytes(log: &Log) -> usize {
+    420 + 69 * log.topics.len() + 2 * log.data.len()
+}
+
+/// The `eth_getLogs` statement. The two functions take the same arguments and return the
+/// same rows in the same order; the second finds the slot bounds of the block window
+/// from its two ends (migration 2026-11-04-000000_get_logs_index_bounds).
+const GET_LOGS_SQL: &str =
+    "SELECT * FROM get_logs_for_block_range_filtered($1, $2, $3, $4, $5, $6, $7, $8)";
+const GET_LOGS_INDEX_BOUNDS_SQL: &str =
+    "SELECT * FROM get_logs_for_block_range_filtered_index_bounds($1, $2, $3, $4, $5, $6, $7, $8)";
+
+/// Statement for the `get_logs_index_bounds` setting: off is the old call exactly.
+fn get_logs_sql(index_bounds: bool) -> &'static str {
+    if index_bounds {
+        GET_LOGS_INDEX_BOUNDS_SQL
+    } else {
+        GET_LOGS_SQL
+    }
 }
 
 impl TransactionStorage {
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            pg_reads_off_workers: false,
+            get_logs_index_bounds: false,
+            admission: None,
+            get_logs_max_logs: None,
+            get_logs_max_response_bytes: None,
+            receipt_log_index_fix: false,
+            one_leg_per_evm_tx: false,
+            solana_v1_old_id_lookup: false,
+        }
+    }
+
+    /// Answer a lookup by the old id of a Solana-wallet tx stored under a sender-bound id
+    /// (`solana_v1_old_id_lookup`; off by default). Only a lookup that finds nothing by its id
+    /// is affected, and the old id answers only when it maps to exactly one tx with a result.
+    /// One SQL call either way, so no extra round trip. Needs migration 2026-11-18-000000.
+    pub fn with_solana_v1_old_id_lookup(mut self, on: bool) -> Self {
+        self.solana_v1_old_id_lookup = on;
+        self
+    }
+
+    /// Write a leg for every EVM tx of a Solana tx (`one_leg_per_evm_tx`; off by default).
+    /// Off writes the rows the old `UNIQUE (slot_number, sol_signature)` allowed: the first
+    /// EVM tx of a Solana tx gets its leg, the others get none.
+    pub fn with_one_leg_per_evm_tx(mut self, on: bool) -> Self {
+        self.one_leg_per_evm_tx = on;
+        self
+    }
+
+    /// Give receipt logs the same `logIndex` as `eth_getLogs` (`receipt_log_index_fix`;
+    /// off by default). Off keeps the old receipt `logIndex`.
+    pub fn with_receipt_log_index_fix(mut self, on: bool) -> Self {
+        self.receipt_log_index_fix = on;
+        self
+    }
+
+    /// Bound how many reads may be in flight and how long one may wait for a connection
+    /// (`pg_read_max_in_flight`, `pg_read_max_wait_ms`; off by default). `None` keeps the
+    /// unbounded path.
+    pub fn with_read_admission(mut self, admission: Option<Arc<ReadAdmission>>) -> Self {
+        self.admission = admission;
+        self
+    }
+
+    /// Cap the matching logs and the estimated response bytes one `get_logs` may return
+    /// (`get_logs_max_logs`, `get_logs_max_response_bytes`; off by default). `None` is no
+    /// cap. Exceeding a cap is an error, never a truncation.
+    pub fn with_get_logs_limits(
+        mut self,
+        max_logs: Option<usize>,
+        max_response_bytes: Option<usize>,
+    ) -> Self {
+        self.get_logs_max_logs = max_logs;
+        self.get_logs_max_response_bytes = max_response_bytes;
+        self
+    }
+
+    /// Serve `eth_getLogs` from the index-bounds SQL function (`get_logs_index_bounds`;
+    /// off by default). Off keeps the old `get_logs_for_block_range_filtered` call.
+    pub fn with_get_logs_index_bounds(mut self, on: bool) -> Self {
+        self.get_logs_index_bounds = on;
+        self
+    }
+
+    /// Run every read on the blocking pool instead of a tokio worker
+    /// (`pg_reads_off_workers`; off by default). Off keeps today's inline path.
+    pub fn with_pg_reads_off_workers(mut self, on: bool) -> Self {
+        self.pg_reads_off_workers = on;
+        self
+    }
+
+    /// One read, on the path `pg_reads_off_workers` picks. See `pg_storage::read_conn`.
+    async fn read<T, F>(&self, f: F) -> ProgramResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut PgConnection) -> ProgramResult<T> + Send + 'static,
+    {
+        super::read_conn_admitted(&self.pool, self.pg_reads_off_workers, &self.admission, f).await
     }
 }
 
@@ -62,6 +188,28 @@ struct TransactionRow {
     /// for every tx type; some legacy rows may still be NULL.
     #[diesel(sql_type = Nullable<VarChar>)]
     from_address: Option<String>,
+}
+
+/// A row of `get_transaction_v1_alias`: a `TransactionRow` and the id it is stored under.
+#[derive(QueryableByName, Debug)]
+struct TransactionAliasRow {
+    #[diesel(sql_type = BigInt)]
+    slot_number: i64,
+
+    #[diesel(sql_type = Binary)]
+    rlp: Vec<u8>,
+
+    #[diesel(sql_type = Jsonb)]
+    tx_result: serde_json::Value,
+
+    #[diesel(sql_type = Nullable<Jsonb>)]
+    receipt_params: Option<serde_json::Value>,
+
+    #[diesel(sql_type = Nullable<VarChar>)]
+    from_address: Option<String>,
+
+    #[diesel(sql_type = VarChar)]
+    resolved_hash: String,
 }
 
 /// Hydrate `from` for a decoded stored tx.
@@ -106,11 +254,15 @@ pub(super) fn resolve_tx_identity(
     resolve_from(tx, from_address);
 }
 
+/// `log_index_fix` (setting `receipt_log_index_fix`, off by default): the log's `logIndex` is
+/// `first_log_index` plus its position in the tx, the number `eth_getLogs` returns for the
+/// same log. Off, it is the earlier numbering.
 #[tracing::instrument(name = "pg_storage::new_receipt", skip(tx_result, receipt_params), fields(tx_hash = ?tx.hash))]
 fn new_receipt(
     tx: &Transaction,
     tx_result: TxResult,
     receipt_params: ReceiptParams,
+    log_index_fix: bool,
 ) -> TransactionReceipt {
     let mut transaction_log_index = receipt_params.first_log_index;
     let transaction_index = U64::from(receipt_params.tx_index);
@@ -128,7 +280,14 @@ fn new_receipt(
             .block_gas_used
             .checked_add(tx_result.gas_report.gas_value)
             .expect("This must never happen - block gas overflow!"),
-        contract_address: indexer::calc_contract_address(&tx.from, &tx.to, &tx.nonce),
+        // The zero sender is the indexer's explicit unknown (a CPI'd call whose signer is
+        // ambiguous): the creation address derives from the real sender, which is not
+        // known, so a receipt names none rather than an address nobody can reach.
+        contract_address: if tx.from.is_zero() {
+            None
+        } else {
+            indexer::calc_contract_address(&tx.from, &tx.to, &tx.nonce)
+        },
         logs: tx_result
             .logs
             .iter()
@@ -139,11 +298,15 @@ fn new_receipt(
                     block_number: Some(receipt_params.block_number),
                     transaction_hash: Some(tx.hash),
                     transaction_index: Some(transaction_index),
-                    log_index: Some(
+                    log_index: Some(if log_index_fix {
+                        U256::from(log_index)
+                            .checked_add(receipt_params.first_log_index)
+                            .expect("Unable to increment log index")
+                    } else {
                         U256::from(log_index)
                             .checked_add(transaction_log_index)
-                            .expect("Unable to increment log index"),
-                    ),
+                            .expect("Unable to increment log index")
+                    }),
                     transaction_log_index: Some(transaction_log_index),
                     removed: Some(false),
                     ..log.clone()
@@ -336,6 +499,42 @@ fn dedup_first_by_hash<T, F: Fn(&T) -> &str>(rows: Vec<T>, key: F) -> Vec<T> {
         .collect()
 }
 
+/// The legs of one slot to write, in the order they are written.
+///
+/// A Solana tx can carry several EVM txs (a pack of Rome calls, Rome calls made by CPI), so
+/// several `(evm_tx_hash, sol_signature)` rows share one `(slot_number, sol_signature)`.
+/// `one_leg_per_evm_tx` on: every row is written (the primary key still drops a repeated
+/// `(evm_tx_hash, sol_signature)`). Off: the first row per `(slot, signature)` only, which is
+/// what `UNIQUE (slot_number, sol_signature)` and `ON CONFLICT DO NOTHING` made of the same
+/// rows. The slot-batch statement adds the other half of that (a row whose
+/// `(slot, signature)` an earlier write already stored is skipped, see `LEGS_INSERT_OFF`).
+fn legs_to_write(legs: Vec<SlotLegRow>, one_leg_per_evm_tx: bool) -> Vec<SlotLegRow> {
+    if one_leg_per_evm_tx {
+        return legs;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(legs.len());
+    legs.into_iter()
+        .filter(|l| seen.insert((l.slot, l.signature.clone())))
+        .collect()
+}
+
+/// `one_leg_per_evm_tx` on: insert every leg.
+const LEGS_INSERT_ON: &str = "INSERT INTO evm_tx_sol_tx (evm_tx_hash, sol_signature, slot_number, tx_idx, instr_idx) \
+     SELECT u.hash, u.sig, u.slot, u.tx_idx, u.instr_idx \
+     FROM unnest($1::text[], $2::text[], $3::bigint[], $4::int[], $5::int[]) \
+          AS u(hash, sig, slot, tx_idx, instr_idx) \
+     ON CONFLICT DO NOTHING;";
+
+/// `one_leg_per_evm_tx` off: as `LEGS_INSERT_ON`, but a leg whose `(slot, signature)` is already
+/// stored is skipped, as the dropped `UNIQUE (slot_number, sol_signature)` did.
+const LEGS_INSERT_OFF: &str = "INSERT INTO evm_tx_sol_tx (evm_tx_hash, sol_signature, slot_number, tx_idx, instr_idx) \
+     SELECT u.hash, u.sig, u.slot, u.tx_idx, u.instr_idx \
+     FROM unnest($1::text[], $2::text[], $3::bigint[], $4::int[], $5::int[]) \
+          AS u(hash, sig, slot, tx_idx, instr_idx) \
+     WHERE NOT EXISTS (SELECT 1 FROM evm_tx_sol_tx e \
+                       WHERE e.slot_number = u.slot AND e.sol_signature = u.sig) \
+     ON CONFLICT DO NOTHING;";
+
 #[cfg(test)]
 mod worker_sizing_tests {
     use super::*;
@@ -358,6 +557,67 @@ mod worker_sizing_tests {
         assert_eq!(worker_count(256), 4);
         assert_eq!(worker_count(1024), 8);
         assert_eq!(worker_count(100_000), MAX_WRITE_WORKERS);
+    }
+}
+
+#[cfg(test)]
+mod legs_to_write_tests {
+    use super::*;
+
+    fn leg(hash: &str, sig: &str, slot: i64, instr_idx: i32) -> SlotLegRow {
+        SlotLegRow {
+            tx_hash: hash.into(),
+            signature: sig.into(),
+            slot,
+            tx_idx: 0,
+            instr_idx,
+        }
+    }
+
+    fn keys(legs: &[SlotLegRow]) -> Vec<(String, String, i64)> {
+        legs.iter()
+            .map(|l| (l.tx_hash.clone(), l.signature.clone(), l.slot))
+            .collect()
+    }
+
+    fn pack() -> Vec<SlotLegRow> {
+        vec![
+            leg("0xa", "s1", 7, 0),
+            leg("0xb", "s1", 7, 1),
+            leg("0xc", "s1", 7, 2),
+            leg("0xc", "s2", 7, 0),
+            leg("0xd", "s1", 8, 0),
+        ]
+    }
+
+    /// Off: the first leg per (slot, signature), as `UNIQUE (slot_number, sol_signature)`
+    /// with `ON CONFLICT DO NOTHING` kept; a second signature of the same tx and the same
+    /// signature in another slot are not touched.
+    #[test]
+    fn off_keeps_the_first_leg_per_slot_and_signature() {
+        let out = legs_to_write(pack(), false);
+        assert_eq!(
+            keys(&out),
+            vec![
+                ("0xa".to_string(), "s1".to_string(), 7),
+                ("0xc".to_string(), "s2".to_string(), 7),
+                ("0xd".to_string(), "s1".to_string(), 8),
+            ]
+        );
+    }
+
+    /// On: every leg, in the order given.
+    #[test]
+    fn on_keeps_every_leg_in_order() {
+        let input = pack();
+        let expected = keys(&input);
+        assert_eq!(keys(&legs_to_write(input, true)), expected);
+    }
+
+    #[test]
+    fn empty_stays_empty() {
+        assert!(legs_to_write(Vec::new(), false).is_empty());
+        assert!(legs_to_write(Vec::new(), true).is_empty());
     }
 }
 
@@ -401,6 +661,7 @@ mod bulk_slot_write_tests {
                         .collect(),
                     origination: Origination::Ecdsa,
                     solana_signer: None,
+                    signing_hash: None,
                 }
             })
             .collect()
@@ -552,6 +813,7 @@ impl TransactionStorage {
     pub(crate) fn write_slot_txs(
         parse_result: &BlockParseResult,
         conn: &mut PgConnection,
+        one_leg_per_evm_tx: bool,
     ) -> ProgramResult<()> {
         {
             {
@@ -609,6 +871,29 @@ impl TransactionStorage {
                         .execute(conn)?;
                 }
 
+                // The old ids (signing hashes) of the txs stored under a sender-bound id: only
+                // those txs have one, so with `solana_v1_sender_bound_id_slot` unset this adds no
+                // statement.
+                let (alias_signing, alias_tx): (Vec<String>, Vec<String>) = parse_result
+                    .transactions
+                    .iter()
+                    .filter_map(|ft| {
+                        ft.signing_hash
+                            .map(|h| (format!("0x{h:x}"), format!("0x{:x}", ft.tx.hash)))
+                    })
+                    .unzip();
+                if !alias_tx.is_empty() {
+                    diesel::sql_query(
+                        "INSERT INTO evm_tx_v1_alias (signing_hash, tx_hash) \
+                         SELECT u.signing_hash, u.tx_hash \
+                         FROM unnest($1::text[], $2::text[]) AS u(signing_hash, tx_hash) \
+                         ON CONFLICT DO NOTHING;",
+                    )
+                    .bind::<Array<Text>, _>(alias_signing)
+                    .bind::<Array<Text>, _>(alias_tx)
+                    .execute(conn)?;
+                }
+
                 // One statement per slot, like the writes above: with ~10 logs
                 // per block this is the highest-cardinality write in the path.
                 if !logs_flat.is_empty() {
@@ -630,14 +915,13 @@ impl TransactionStorage {
                         .execute(conn)?;
                 }
 
+                let legs_flat = legs_to_write(legs_flat, one_leg_per_evm_tx);
                 if !legs_flat.is_empty() {
-                    diesel::sql_query(
-                        "INSERT INTO evm_tx_sol_tx (evm_tx_hash, sol_signature, slot_number, tx_idx, instr_idx) \
-                         SELECT u.hash, u.sig, u.slot, u.tx_idx, u.instr_idx \
-                         FROM unnest($1::text[], $2::text[], $3::bigint[], $4::int[], $5::int[]) \
-                              AS u(hash, sig, slot, tx_idx, instr_idx) \
-                         ON CONFLICT DO NOTHING;",
-                    )
+                    diesel::sql_query(if one_leg_per_evm_tx {
+                        LEGS_INSERT_ON
+                    } else {
+                        LEGS_INSERT_OFF
+                    })
                         .bind::<Array<Text>, _>(legs_flat.iter().map(|l| l.tx_hash.clone()).collect::<Vec<_>>())
                         .bind::<Array<Text>, _>(legs_flat.iter().map(|l| l.signature.clone()).collect::<Vec<_>>())
                         .bind::<Array<BigInt>, _>(legs_flat.iter().map(|l| l.slot).collect::<Vec<_>>())
@@ -687,6 +971,7 @@ impl TransactionStorage {
 
         for chunk in slots.chunks(per) {
             let pool = self.pool.clone();
+            let one_leg_per_evm_tx = self.one_leg_per_evm_tx;
             // Clone this worker's slice of the batch; diesel is blocking, so the
             // work goes to a blocking thread rather than an async worker.
             let mine: Vec<BlockParseResult> = chunk
@@ -696,7 +981,7 @@ impl TransactionStorage {
             handles.push(tokio::task::spawn_blocking(move || -> ProgramResult<()> {
                 pool.get()?.transaction(|conn| {
                     for pr in &mine {
-                        Self::write_slot_txs(pr, conn)?;
+                        Self::write_slot_txs(pr, conn, one_leg_per_evm_tx)?;
                     }
                     Ok(())
                 })
@@ -731,17 +1016,55 @@ impl TransactionStorage {
     ) -> ProgramResult<()> {
         self.pool.get()?.transaction(|conn| {
             for pr in parse_result.values() {
-                Self::write_slot_txs(pr, conn)?;
+                Self::write_slot_txs(pr, conn, self.one_leg_per_evm_tx)?;
             }
             Ok(())
         })
     }
 
+    /// The rows of `get_transaction` for `tx_hash` and the id they are stored under (the one
+    /// asked for, unless `solana_v1_old_id_lookup` answered an old id by its tx's new one).
     #[tracing::instrument(name = "pg_storage::get_transaction_internal", skip(self), fields(tx_hash = ?tx_hash))]
-    fn get_transaction_internal(&self, tx_hash: &TxHash) -> ProgramResult<Vec<TransactionRow>> {
-        Ok(diesel::sql_query("SELECT * FROM get_transaction($1)")
-            .bind::<Text, _>(format!("0x{:x}", tx_hash))
-            .load(&mut self.pool.get()?)?)
+    async fn get_transaction_internal(
+        &self,
+        tx_hash: &TxHash,
+    ) -> ProgramResult<(Vec<TransactionRow>, TxHash)> {
+        let hash = format!("0x{:x}", tx_hash);
+        if self.solana_v1_old_id_lookup {
+            let rows: Vec<TransactionAliasRow> = self
+                .read(move |conn| {
+                    Ok(diesel::sql_query(
+                        "SELECT slot_number, rlp, tx_result, receipt_params, from_address, resolved_hash \
+                         FROM get_transaction_v1_alias($1)",
+                    )
+                    .bind::<Text, _>(hash)
+                    .load(conn)?)
+                })
+                .await?;
+            let stored = rows
+                .first()
+                .and_then(|row| TxHash::from_str(&row.resolved_hash).ok())
+                .unwrap_or(*tx_hash);
+            let rows = rows
+                .into_iter()
+                .map(|row| TransactionRow {
+                    slot_number: row.slot_number,
+                    rlp: row.rlp,
+                    tx_result: row.tx_result,
+                    receipt_params: row.receipt_params,
+                    from_address: row.from_address,
+                })
+                .collect();
+            return Ok((rows, stored));
+        }
+        let rows = self
+            .read(move |conn| {
+                Ok(diesel::sql_query("SELECT * FROM get_transaction($1)")
+                    .bind::<Text, _>(hash)
+                    .load(conn)?)
+            })
+            .await?;
+        Ok((rows, *tx_hash))
     }
 
     #[tracing::instrument(name = "pg_storage::get_transaction_receipt", skip(self), fields(tx_hash = ?tx_hash))]
@@ -749,7 +1072,8 @@ impl TransactionStorage {
         &self,
         tx_hash: &TxHash,
     ) -> ProgramResult<Option<TransactionReceipt>> {
-        let rows = self.get_transaction_internal(tx_hash)?;
+        let (rows, tx_hash) = self.get_transaction_internal(tx_hash).await?;
+        let tx_hash = &tx_hash;
         let mut tx = None;
         let mut results = BTreeMap::new();
 
@@ -771,7 +1095,10 @@ impl TransactionStorage {
 
             let receipt_params: ReceiptParams = serde_json::from_value(receipt_params)?;
             let tx_result: TxResult = serde_json::from_value(row.tx_result)?;
-            results.insert(row.slot_number, new_receipt(tx, tx_result, receipt_params));
+            results.insert(
+                row.slot_number,
+                new_receipt(tx, tx_result, receipt_params, self.receipt_log_index_fix),
+            );
         }
 
         Ok(results.last_key_value().map(|(_, receipt)| receipt.clone()))
@@ -799,14 +1126,24 @@ impl TransactionStorage {
 
         let tx_hash_str = format!("0x{:x}", tx_hash);
 
-        let rows: Vec<Row> = diesel::sql_query(
-            "SELECT sol_signature, slot_number \
-             FROM evm_tx_sol_tx \
-             WHERE evm_tx_hash = $1 \
-             ORDER BY slot_number ASC",
-        )
-        .bind::<VarChar, _>(tx_hash_str)
-        .load(&mut self.pool.get()?)?;
+        let old_id_lookup = self.solana_v1_old_id_lookup;
+        let rows: Vec<Row> = self
+            .read(move |conn| {
+                // The old-id setting is the one function that also tries the id as an old id
+                // when nothing is stored under it; off, the query is the old one exactly.
+                let sql = if old_id_lookup {
+                    "SELECT sol_signature, slot_number FROM get_sol_sigs_v1_alias($1)"
+                } else {
+                    "SELECT sol_signature, slot_number \
+                     FROM evm_tx_sol_tx \
+                     WHERE evm_tx_hash = $1 \
+                     ORDER BY slot_number ASC"
+                };
+                Ok(diesel::sql_query(sql)
+                    .bind::<VarChar, _>(tx_hash_str)
+                    .load(conn)?)
+            })
+            .await?;
 
         Ok(rows
             .into_iter()
@@ -814,8 +1151,10 @@ impl TransactionStorage {
             .collect::<Vec<_>>())
     }
 
-    /// All Solana legs of an EVM tx, ordered by (slot, tx_idx, instr_idx) =
-    /// execution order — across AND within Solana blocks. Ordinals are persisted
+    /// All Solana legs of an EVM tx, ordered by (slot, tx_idx, instruction order) =
+    /// execution order — across AND within Solana blocks. The instruction order is
+    /// `instr_order_key` (a Rome call issued by CPI sorts right after the top-level
+    /// instruction it runs under, not by its raw `instr_idx`), applied after loading. Ordinals are persisted
     /// by `register_parse_results`; legacy rows (pre-ordinal migration) carry
     /// 0/0 and sort by slot only. Storage-backed path to reconstruct an
     /// iterative tx's full execution sequence.
@@ -839,16 +1178,21 @@ impl TransactionStorage {
         }
 
         let tx_hash_str = format!("0x{:x}", tx_hash);
-        let rows: Vec<Row> = diesel::sql_query(
-            "SELECT sol_signature, slot_number, tx_idx, instr_idx \
-             FROM evm_tx_sol_tx \
-             WHERE evm_tx_hash = $1 \
-             ORDER BY slot_number ASC, tx_idx ASC, instr_idx ASC",
-        )
-        .bind::<VarChar, _>(tx_hash_str)
-        .load(&mut self.pool.get()?)?;
+        let rows: Vec<Row> = self
+            .read(move |conn| {
+                Ok(diesel::sql_query(
+                    "SELECT sol_signature, slot_number, tx_idx, instr_idx \
+                     FROM evm_tx_sol_tx \
+                     WHERE evm_tx_hash = $1 \
+                     ORDER BY slot_number ASC, tx_idx ASC, instr_idx ASC",
+                )
+                .bind::<VarChar, _>(tx_hash_str)
+                .load(conn)?)
+            })
+            .await?;
 
-        rows.into_iter()
+        let mut legs = rows
+            .into_iter()
             .map(|r| {
                 Ok(SolLeg {
                     slot: r.slot_number as Slot,
@@ -858,12 +1202,16 @@ impl TransactionStorage {
                         .map_err(|e| Custom(format!("bad sol_signature in evm_tx_sol_tx: {e}")))?,
                 })
             })
-            .collect()
+            .collect::<ProgramResult<Vec<SolLeg>>>()?;
+        // The query orders by the raw `instr_idx`; a CPI'd call's is above every top-level one.
+        sort_legs_in_execution_order(&mut legs);
+        Ok(legs)
     }
 
     #[tracing::instrument(name = "pg_storage::get_transaction", skip(self), fields(tx_hash = ?tx_hash))]
     pub async fn get_transaction(&self, tx_hash: &TxHash) -> ProgramResult<Option<Transaction>> {
-        let rows = self.get_transaction_internal(tx_hash)?;
+        let (rows, tx_hash) = self.get_transaction_internal(tx_hash).await?;
+        let tx_hash = &tx_hash;
         let mut tx = None;
         let mut results = BTreeMap::new();
 
@@ -957,21 +1305,21 @@ impl TransactionStorage {
         let from_i = from_block.as_u64() as i64;
         let to_i = to_block.as_u64() as i64;
         let t = topic_params;
-        let rows: Vec<LogsRow> = super::with_conn(&self.pool, move |conn| {
-            Ok(diesel::sql_query(
-                "SELECT * FROM get_logs_for_block_range_filtered($1, $2, $3, $4, $5, $6, $7, $8)",
-            )
-            .bind::<BigInt, _>(from_i)
-            .bind::<BigInt, _>(to_i)
-            .bind::<Nullable<Array<Text>>, _>(addr_params)
-            .bind::<Nullable<Array<Text>>, _>(t[0].clone())
-            .bind::<Nullable<Array<Text>>, _>(t[1].clone())
-            .bind::<Nullable<Array<Text>>, _>(t[2].clone())
-            .bind::<Nullable<Array<Text>>, _>(t[3].clone())
-            .bind::<Nullable<BigInt>, _>(limit_param)
-            .load(conn)?)
-        })
-        .await?;
+        let sql = get_logs_sql(self.get_logs_index_bounds);
+        let rows: Vec<LogsRow> =
+            super::with_conn_admitted(&self.pool, &self.admission, move |conn| {
+                Ok(diesel::sql_query(sql)
+                    .bind::<BigInt, _>(from_i)
+                    .bind::<BigInt, _>(to_i)
+                    .bind::<Nullable<Array<Text>>, _>(addr_params)
+                    .bind::<Nullable<Array<Text>>, _>(t[0].clone())
+                    .bind::<Nullable<Array<Text>>, _>(t[1].clone())
+                    .bind::<Nullable<Array<Text>>, _>(t[2].clone())
+                    .bind::<Nullable<Array<Text>>, _>(t[3].clone())
+                    .bind::<Nullable<BigInt>, _>(limit_param)
+                    .load(conn)?)
+            })
+            .await?;
 
         if let Some(cap) = max_tx_rows {
             if rows.len() > cap {
@@ -982,6 +1330,7 @@ impl TransactionStorage {
         }
 
         let mut result = Vec::new();
+        let mut response_bytes = 0usize;
         for row in rows {
             let tx_hash = H256::from_str(&row.tx_hash).unwrap_or_default();
             let receipt_params: ReceiptParams = serde_json::from_value(row.receipt_params)?;
@@ -1014,6 +1363,25 @@ impl TransactionStorage {
                     continue;
                 }
 
+                // The tx-row cap above bounds receipts, not the logs inside them: stop
+                // expanding as soon as a log cap is passed. Both caps are off by default.
+                if let Some(cap) = self.get_logs_max_logs {
+                    if result.len() >= cap {
+                        return Err(Custom(format!(
+                            "get_logs query returned more than {cap} logs — narrow the block range or filters"
+                        )));
+                    }
+                }
+                if let Some(cap) = self.get_logs_max_response_bytes {
+                    response_bytes =
+                        response_bytes.saturating_add(estimated_log_response_bytes(log));
+                    if response_bytes > cap {
+                        return Err(Custom(format!(
+                            "get_logs query returned more than {cap} bytes of logs — narrow the block range or filters"
+                        )));
+                    }
+                }
+
                 result.push(Log {
                     block_hash: Some(receipt_params.blockhash),
                     block_number: Some(receipt_params.block_number),
@@ -1038,8 +1406,10 @@ impl TransactionStorage {
             tx_count: Option<i64>,
         }
 
-        let row: TxCountRow = diesel::sql_query(
-            "SELECT (
+        let row: TxCountRow = self
+            .read(move |conn| {
+                Ok(diesel::sql_query(
+                    "SELECT (
                 CASE WHEN EXISTS (SELECT 1 FROM eth_block WHERE (params).number = $1)
                 THEN (
                     SELECT COUNT(ebt.tx_hash)::BIGINT
@@ -1050,9 +1420,11 @@ impl TransactionStorage {
                 )
                 ELSE NULL END
             ) AS tx_count",
-        )
-        .bind::<BigInt, _>(number.as_u64() as i64)
-        .get_result(&mut self.pool.get()?)?;
+                )
+                .bind::<BigInt, _>(number.as_u64() as i64)
+                .get_result(conn)?)
+            })
+            .await?;
 
         Ok(row.tx_count.map(|c| U64::from(c as u64)))
     }
@@ -1066,8 +1438,10 @@ impl TransactionStorage {
         }
 
         let hash_str = format!("0x{:x}", hash);
-        let row: TxCountRow = diesel::sql_query(
-            "SELECT (
+        let row: TxCountRow = self
+            .read(move |conn| {
+                Ok(diesel::sql_query(
+                    "SELECT (
                 CASE WHEN EXISTS (SELECT 1 FROM eth_block WHERE (params).blockhash = $1)
                 THEN (
                     SELECT COUNT(ebt.tx_hash)::BIGINT
@@ -1078,9 +1452,11 @@ impl TransactionStorage {
                 )
                 ELSE NULL END
             ) AS tx_count",
-        )
-        .bind::<VarChar, _>(hash_str)
-        .get_result(&mut self.pool.get()?)?;
+                )
+                .bind::<VarChar, _>(hash_str)
+                .get_result(conn)?)
+            })
+            .await?;
 
         Ok(row.tx_count.map(|c| U64::from(c as u64)))
     }
@@ -1097,15 +1473,19 @@ impl TransactionStorage {
             tx_hash: String,
         }
 
-        let rows: Vec<TxHashRow> = diesel::sql_query(
-            "SELECT ebt.tx_hash FROM eth_block eb
+        let rows: Vec<TxHashRow> = self
+            .read(move |conn| {
+                Ok(diesel::sql_query(
+                    "SELECT ebt.tx_hash FROM eth_block eb
              JOIN eth_block_txs ebt ON ebt.slot_number = eb.slot_number AND ebt.slot_block_idx = eb.slot_block_idx
              WHERE (eb.params).number = $1 AND ebt.tx_idx = $2
              LIMIT 1",
-        )
-        .bind::<BigInt, _>(number.as_u64() as i64)
-        .bind::<Integer, _>(index.as_u64() as i32)
-        .load(&mut self.pool.get()?)?;
+                )
+                .bind::<BigInt, _>(number.as_u64() as i64)
+                .bind::<Integer, _>(index.as_u64() as i32)
+                .load(conn)?)
+            })
+            .await?;
 
         match rows.into_iter().next() {
             None => Ok(None),
@@ -1130,15 +1510,19 @@ impl TransactionStorage {
         }
 
         let hash_str = format!("0x{:x}", hash);
-        let rows: Vec<TxHashRow> = diesel::sql_query(
-            "SELECT ebt.tx_hash FROM eth_block eb
+        let rows: Vec<TxHashRow> = self
+            .read(move |conn| {
+                Ok(diesel::sql_query(
+                    "SELECT ebt.tx_hash FROM eth_block eb
              JOIN eth_block_txs ebt ON ebt.slot_number = eb.slot_number AND ebt.slot_block_idx = eb.slot_block_idx
              WHERE (eb.params).blockhash = $1 AND ebt.tx_idx = $2
              LIMIT 1",
-        )
-        .bind::<VarChar, _>(hash_str)
-        .bind::<Integer, _>(index.as_u64() as i32)
-        .load(&mut self.pool.get()?)?;
+                )
+                .bind::<VarChar, _>(hash_str)
+                .bind::<Integer, _>(index.as_u64() as i32)
+                .load(conn)?)
+            })
+            .await?;
 
         match rows.into_iter().next() {
             None => Ok(None),
@@ -1175,19 +1559,27 @@ impl TransactionStorage {
             #[diesel(sql_type = BigInt)]
             cnt: i64,
         }
-        let exists: ExistsRow = diesel::sql_query(
-            "SELECT COUNT(*)::BIGINT AS cnt FROM eth_block WHERE (params).number = $1",
-        )
-        .bind::<BigInt, _>(number.as_u64() as i64)
-        .get_result(&mut self.pool.get()?)?;
+        let exists: ExistsRow = self
+            .read(move |conn| {
+                Ok(diesel::sql_query(
+                    "SELECT COUNT(*)::BIGINT AS cnt FROM eth_block WHERE (params).number = $1",
+                )
+                .bind::<BigInt, _>(number.as_u64() as i64)
+                .get_result(conn)?)
+            })
+            .await?;
 
         if exists.cnt == 0 {
             return Ok(None);
         }
 
-        let rows: Vec<ReceiptRow> = diesel::sql_query("SELECT * FROM get_block_receipts_data($1)")
-            .bind::<BigInt, _>(number.as_u64() as i64)
-            .load(&mut self.pool.get()?)?;
+        let rows: Vec<ReceiptRow> = self
+            .read(move |conn| {
+                Ok(diesel::sql_query("SELECT * FROM get_block_receipts_data($1)")
+                    .bind::<BigInt, _>(number.as_u64() as i64)
+                    .load(conn)?)
+            })
+            .await?;
 
         let mut receipts = Vec::with_capacity(rows.len());
         for row in rows {
@@ -1205,7 +1597,12 @@ impl TransactionStorage {
             let receipt_params: ReceiptParams = serde_json::from_value(row.receipt_params)?;
             let tx_result: TxResult = serde_json::from_value(row.tx_result)?;
 
-            receipts.push(new_receipt(&tx, tx_result, receipt_params));
+            receipts.push(new_receipt(
+                &tx,
+                tx_result,
+                receipt_params,
+                self.receipt_log_index_fix,
+            ));
         }
 
         Ok(Some(receipts))
@@ -1220,10 +1617,16 @@ impl TransactionStorage {
         }
 
         let addr_str = format!("0x{:x}", address);
-        let row: CountRow = diesel::sql_query("SELECT get_tx_count_at_block($1, $2) AS count")
-            .bind::<VarChar, _>(addr_str)
-            .bind::<BigInt, _>(block.as_u64() as i64)
-            .get_result(&mut self.pool.get()?)?;
+        let row: CountRow = self
+            .read(move |conn| {
+                Ok(
+                    diesel::sql_query("SELECT get_tx_count_at_block($1, $2) AS count")
+                        .bind::<VarChar, _>(addr_str)
+                        .bind::<BigInt, _>(block.as_u64() as i64)
+                        .get_result(conn)?,
+                )
+            })
+            .await?;
 
         Ok(U64::from(row.count.unwrap_or(0) as u64))
     }
@@ -1367,7 +1770,7 @@ mod test {
     ///
     /// `CREATE`/`DROP DATABASE` can't run inside a transaction, so a raw admin
     /// connection (simple protocol via `batch_execute`) is used for both.
-    struct TestDb {
+    pub(super) struct TestDb {
         pool: Arc<PgPool>,
         base: String,
         db: String,
@@ -1375,7 +1778,7 @@ mod test {
 
     impl TestDb {
         /// Provision the DB, or `None` to skip when no test DB is configured.
-        fn create() -> Option<Self> {
+        pub(super) fn create() -> Option<Self> {
             use {diesel::connection::SimpleConnection, std::sync::atomic::Ordering};
             let base = base_url()?;
             let db = format!(
@@ -1391,6 +1794,7 @@ mod test {
 
             let pool_url = with_db(&base, &db);
             let pool = crate::indexer::pg_storage::config::PgPoolConfig::from_url(&pool_url)
+                .with_max_connections(10)
                 .init()
                 .expect("init pool");
 
@@ -1405,7 +1809,7 @@ mod test {
             })
         }
 
-        fn pool(&self) -> Arc<PgPool> {
+        pub(super) fn pool(&self) -> Arc<PgPool> {
             self.pool.clone()
         }
     }
@@ -1511,6 +1915,7 @@ mod test {
                 legs,
                 origination: Origination::SolanaUnsigned,
                 solana_signer: Some(Pubkey::new_unique()),
+                signing_hash: None,
             }],
             eth_blocks: vec![],
             slot_aligned: false,
@@ -1532,6 +1937,173 @@ mod test {
         );
         assert_eq!(got[0].signature, sig(3), "signature travels with its leg");
         assert_eq!(got[2].signature, sig(1));
+    }
+
+    /// A pack of three EVM txs in one Solana tx (slot 1000), the first of them also with a
+    /// second Solana signature, then a later slot whose tx has a leg in that same Solana tx
+    /// (a leg of an earlier slot). Registered slot by slot.
+    fn pack_slots() -> Vec<BTreeMap<u64, BlockParseResult>> {
+        use crate::indexer::parsers::SolLeg;
+        let sig = |n: u8| SolSignature::from([n; 64]);
+        let tx = |n: u8| Transaction {
+            hash: H256::repeat_byte(n),
+            nonce: U256::from(n),
+            from: Address::from([0x11; 20]),
+            to: Some(Address::from([0x22; 20])),
+            value: U256::zero(),
+            gas: U256::from(21000),
+            input: Bytes::new(),
+            transaction_type: Some(U64::from(2)),
+            max_fee_per_gas: Some(U256::zero()),
+            max_priority_fee_per_gas: Some(U256::zero()),
+            access_list: Some(Default::default()),
+            chain_id: Some(U256::from(1001)),
+            gas_price: None,
+            v: U64::zero(),
+            r: U256::zero(),
+            s: U256::zero(),
+            ..Default::default()
+        };
+        let finalized = |n: u8, slot: u64, legs: Vec<SolLeg>| FinalizedTx {
+            tx: tx(n),
+            tx_result: dummy_tx_result(slot),
+            sol_txs: vec![],
+            legs,
+            origination: Origination::SolanaUnsigned,
+            solana_signer: Some(Pubkey::new_unique()),
+            signing_hash: None,
+        };
+        let leg = |slot: u64, tx_idx: u32, instr_idx: u32, s: u8| SolLeg {
+            slot,
+            tx_idx,
+            instr_idx,
+            signature: sig(s),
+        };
+        let result = |slot: u64, txs: Vec<FinalizedTx>| BlockParseResult {
+            slot_number: slot,
+            solana_blockhash: H256::zero(),
+            parent_solana_blockhash: H256::zero(),
+            timestamp: Some(0),
+            transactions: txs,
+            eth_blocks: vec![],
+            slot_aligned: false,
+        };
+        vec![
+            BTreeMap::from([(
+                1000u64,
+                result(
+                    1000,
+                    vec![
+                        finalized(0xa1, 1000, vec![leg(1000, 0, 0, 9), leg(1000, 5, 0, 4)]),
+                        finalized(0xa2, 1000, vec![leg(1000, 0, 1, 9)]),
+                        finalized(0xa3, 1000, vec![leg(1000, 0, 1048576 + 2, 9)]),
+                    ],
+                ),
+            )]),
+            BTreeMap::from([(
+                1001u64,
+                result(1001, vec![finalized(0xa4, 1001, vec![leg(1000, 0, 3, 9)])]),
+            )]),
+        ]
+    }
+
+    /// Every `evm_tx_sol_tx` row, in a fixed order.
+    fn all_leg_rows(pool: &PgPool) -> Vec<(String, String, i64, i32, i32)> {
+        #[derive(diesel::QueryableByName)]
+        struct R {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            evm_tx_hash: String,
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            sol_signature: String,
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            slot_number: i64,
+            #[diesel(sql_type = diesel::sql_types::Integer)]
+            tx_idx: i32,
+            #[diesel(sql_type = diesel::sql_types::Integer)]
+            instr_idx: i32,
+        }
+        diesel::sql_query(
+            "SELECT evm_tx_hash, sol_signature, slot_number, tx_idx, instr_idx \
+             FROM evm_tx_sol_tx ORDER BY evm_tx_hash, slot_number, tx_idx, instr_idx",
+        )
+        .load::<R>(&mut pool.get().unwrap())
+        .expect("read evm_tx_sol_tx")
+        .into_iter()
+        .map(|r| (r.evm_tx_hash, r.sol_signature, r.slot_number, r.tx_idx, r.instr_idx))
+        .collect()
+    }
+
+    /// Register `pack_slots` slot by slot with the given setting on a database; with
+    /// `old_constraint` the database also gets `UNIQUE (slot_number, sol_signature)` back
+    /// (the schema before the one-leg-per-EVM-tx migrations).
+    async fn leg_rows_after_pack(
+        one_leg_per_evm_tx: bool,
+        old_constraint: bool,
+    ) -> Option<Vec<(String, String, i64, i32, i32)>> {
+        let testdb = TestDb::create()?;
+        let pool = testdb.pool();
+        if old_constraint {
+            diesel::sql_query(
+                "ALTER TABLE evm_tx_sol_tx \
+                 ADD CONSTRAINT evm_tx_sol_tx_slot_number_sol_signature_key \
+                 UNIQUE (slot_number, sol_signature)",
+            )
+            .execute(&mut pool.get().unwrap())
+            .expect("re-add the old constraint");
+        }
+        seed_slot(&pool, 1000i64);
+        seed_slot(&pool, 1001i64);
+        let storage = TransactionStorage::new(pool.clone()).with_one_leg_per_evm_tx(one_leg_per_evm_tx);
+        for slot in pack_slots() {
+            storage.register_parse_results(&slot).await.expect("register_parse_results");
+        }
+        Some(all_leg_rows(&pool))
+    }
+
+    /// Four EVM txs share one Solana tx (three in its slot, one of the next slot): with
+    /// the setting on each has its own leg and `get_sol_sigs_for_evm_tx` answers for each; a
+    /// tx's other signature is kept.
+    #[tokio::test]
+    async fn one_leg_per_evm_tx_on_writes_a_leg_for_every_tx_of_a_solana_tx() {
+        let Some(rows) = leg_rows_after_pack(true, false).await else {
+            eprintln!("SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)");
+            return;
+        };
+        let sig = |n: u8| SolSignature::from([n; 64]).to_string();
+        let h = |n: u8| format!("0x{:x}", H256::repeat_byte(n));
+        assert_eq!(
+            rows,
+            vec![
+                (h(0xa1), sig(9), 1000, 0, 0),
+                (h(0xa1), sig(4), 1000, 5, 0),
+                (h(0xa2), sig(9), 1000, 0, 1),
+                (h(0xa3), sig(9), 1000, 0, 1048576 + 2),
+                (h(0xa4), sig(9), 1000, 0, 3),
+            ]
+        );
+    }
+
+    /// Off keeps the earlier rows. With the setting off, on the schema without the constraint, the rows
+    /// are exactly those the old code wrote on the old schema (the same SQL, the constraint
+    /// back): only the first tx of the Solana tx has a leg, a later slot's tx included.
+    #[tokio::test]
+    async fn one_leg_per_evm_tx_off_writes_what_the_old_constraint_allowed() {
+        let Some(old) = leg_rows_after_pack(true, true).await else {
+            eprintln!("SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)");
+            return;
+        };
+        let off = leg_rows_after_pack(false, false).await.expect("db configured");
+        let sig = |n: u8| SolSignature::from([n; 64]).to_string();
+        let h = |n: u8| format!("0x{:x}", H256::repeat_byte(n));
+        assert_eq!(
+            old,
+            vec![(h(0xa1), sig(9), 1000, 0, 0), (h(0xa1), sig(4), 1000, 5, 0)],
+            "the old schema keeps one row per (slot, signature)"
+        );
+        assert_eq!(off, old, "setting off writes the same rows as the old constraint");
+        // Setting off also on the old schema: the same again.
+        let off_old = leg_rows_after_pack(false, true).await.expect("db configured");
+        assert_eq!(off_old, old);
     }
 
     /// THE load-bearing test: a Solana-native (DoTxUnsigned) tx must persist +
@@ -1609,6 +2181,7 @@ mod test {
                 legs: vec![],
                 origination: Origination::SolanaUnsigned,
                 solana_signer: Some(signer),
+                signing_hash: None,
             }],
             eth_blocks: vec![],
             slot_aligned: false,
@@ -1732,6 +2305,7 @@ mod test {
                 legs: vec![],
                 origination: Origination::SolanaUnsigned,
                 solana_signer: Some(signer),
+                signing_hash: None,
             }],
             eth_blocks: vec![],
             slot_aligned: false,
@@ -1864,16 +2438,34 @@ mod test {
     /// `eth_block_txs` and `evm_tx_result`, and `tx_result` is serialized with
     /// the same `serde_json::to_value(TxResult)` call production uses.
     fn seed_logged_block(pool: &PgPool, block_number: u64, txs: &[(H256, Vec<Log>)]) {
-        let slot = block_number;
+        let blockhash = H256::from_low_u64_be(0xB10C_0000 + block_number);
+        seed_block_at(pool, block_number, 0, block_number, 0, blockhash, txs);
+    }
+
+    /// `seed_logged_block` with the slot, the block index in the slot, the block
+    /// number, the first `tx_idx` and the block hash chosen by the caller, so a
+    /// fixture can hold several blocks in one slot, two rows with the same number
+    /// (a fork row beside the canonical one) and gaps between slots and numbers.
+    /// `tx_idx_base` keeps (number, tx_idx) unique across rows that share a number,
+    /// so the order of the result is fully determined.
+    fn seed_block_at(
+        pool: &PgPool,
+        slot: u64,
+        block_idx: i32,
+        block_number: u64,
+        tx_idx_base: usize,
+        blockhash: H256,
+        txs: &[(H256, Vec<Log>)],
+    ) {
         seed_slot(pool, slot as i64);
         let mut conn = pool.get().unwrap();
 
-        let blockhash = H256::from_low_u64_be(0xB10C_0000 + block_number);
         diesel::sql_query(
             "INSERT INTO eth_block (slot_number, slot_block_idx, block_gas_used, slot_timestamp, params) \
-             VALUES ($1, 0, 0::NUMERIC, 0, ($2, NULL, $3, 0)::BlockParams);",
+             VALUES ($1, $2, 0::NUMERIC, 0, ($3, NULL, $4, 0)::BlockParams);",
         )
         .bind::<BigInt, _>(slot as i64)
+        .bind::<Integer, _>(block_idx)
         .bind::<VarChar, _>(format!("0x{:x}", blockhash))
         .bind::<BigInt, _>(block_number as i64)
         .execute(&mut conn)
@@ -1908,11 +2500,12 @@ mod test {
             .expect("insert evm_tx_result");
             diesel::sql_query(
                 "INSERT INTO eth_block_txs (slot_number, slot_block_idx, tx_hash, tx_idx) \
-                 VALUES ($1, 0, $2, $3);",
+                 VALUES ($1, $2, $3, $4);",
             )
             .bind::<BigInt, _>(slot as i64)
+            .bind::<Integer, _>(block_idx)
             .bind::<VarChar, _>(format!("0x{:x}", tx_hash))
-            .bind::<Integer, _>(tx_idx as i32)
+            .bind::<Integer, _>((tx_idx_base + tx_idx) as i32)
             .execute(&mut conn)
             .expect("insert eth_block_txs");
 
@@ -1998,6 +2591,7 @@ mod test {
                 legs: vec![],
                 origination: Origination::SolanaUnsigned,
                 solana_signer: Some(Pubkey::new_unique()),
+                signing_hash: None,
             }],
             eth_blocks: vec![],
             slot_aligned: false,
@@ -2252,6 +2846,7 @@ mod test {
             legs: vec![],
             origination: Origination::SolanaUnsigned,
             solana_signer: Some(Pubkey::new_unique()),
+            signing_hash: None,
         };
         let parse_result = BlockParseResult {
             slot_number: slot,
@@ -2555,6 +3150,961 @@ mod test {
         assert_eq!(rows.len(), 1, "max_rows must LIMIT server-side");
     }
 
+    // ---------- get_logs_index_bounds: old vs new SQL function ----------
+
+    const OLD_LOGS_FN: &str = "get_logs_for_block_range_filtered";
+    const NEW_LOGS_FN: &str = "get_logs_for_block_range_filtered_index_bounds";
+
+    /// One row of either function, with the JSONB columns as text so the whole row is
+    /// compared, in the order the function returned it.
+    #[derive(QueryableByName, Debug, PartialEq, Eq)]
+    struct LogsFnRow {
+        #[diesel(sql_type = VarChar)]
+        tx_hash: String,
+        #[diesel(sql_type = Text)]
+        tx_result: String,
+        #[diesel(sql_type = Text)]
+        receipt_params: String,
+    }
+
+    /// Address, topic0 and `max_rows` arguments of one call (topics 1..3 stay wildcards).
+    #[derive(Clone, Debug)]
+    struct LogsFilter {
+        addresses: Option<Vec<String>>,
+        topic0: Option<Vec<String>>,
+        max_rows: Option<i64>,
+    }
+
+    impl LogsFilter {
+        fn none() -> Self {
+            Self {
+                addresses: None,
+                topic0: None,
+                max_rows: None,
+            }
+        }
+    }
+
+    fn call_logs_fn(
+        conn: &mut PgConnection,
+        function: &str,
+        from: i64,
+        to: i64,
+        f: &LogsFilter,
+    ) -> Vec<LogsFnRow> {
+        diesel::sql_query(format!(
+            "SELECT tx_hash, tx_result::text AS tx_result, receipt_params::text AS receipt_params \
+             FROM {function}($1, $2, $3, $4, $5, $6, $7, $8)"
+        ))
+        .bind::<BigInt, _>(from)
+        .bind::<BigInt, _>(to)
+        .bind::<Nullable<Array<Text>>, _>(f.addresses.clone())
+        .bind::<Nullable<Array<Text>>, _>(f.topic0.clone())
+        .bind::<Nullable<Array<Text>>, _>(None::<Vec<String>>)
+        .bind::<Nullable<Array<Text>>, _>(None::<Vec<String>>)
+        .bind::<Nullable<Array<Text>>, _>(None::<Vec<String>>)
+        .bind::<Nullable<BigInt>, _>(f.max_rows)
+        .load(conn)
+        .unwrap_or_else(|e| panic!("{function}({from}, {to}) failed: {e}"))
+    }
+
+    /// Asserts both functions return the SAME rows in the SAME order, and returns them.
+    fn same_rows_old_and_new(
+        conn: &mut PgConnection,
+        from: i64,
+        to: i64,
+        f: &LogsFilter,
+    ) -> Vec<LogsFnRow> {
+        let old = call_logs_fn(conn, OLD_LOGS_FN, from, to, f);
+        let new = call_logs_fn(conn, NEW_LOGS_FN, from, to, f);
+        assert_eq!(
+            new, old,
+            "index-bounds function differs from the old one for window [{from}, {to}] and {f:?}"
+        );
+        new
+    }
+
+    fn fixture_hash(n: u64) -> H256 {
+        H256::from_low_u64_be(n)
+    }
+
+    /// Blocks listed in slot order; the block number never decreases as the slot grows
+    /// (the invariant the migration relies on; slot-aligned chains meet it with
+    /// number = slot). The fixture holds:
+    ///  - slot 100 with two blocks (numbers 100 and 101), and slot 107 with two (105, 106);
+    ///  - number 101 at slots 100 and 101, number 105 at slots 106 and 107, number 111 at
+    ///    slots 111 and 112: a second row carrying the same number as the canonical row,
+    ///    at the lower end, the upper end and in between (a fork row, a replaced block);
+    ///  - gaps in the slots (102, 104, 105, 108, 109, 114) and in the numbers (103, 104,
+    ///    107..109);
+    ///  - an empty block (number 113, no txs) and a not-yet-produced row (NULL params).
+    /// Logs: addr1 / addr2, topic0 t0a / t0b.
+    fn seed_bounds_fixture(pool: &PgPool) -> (Address, Address, H256, H256) {
+        let addr1 = Address::from([0x11; 20]);
+        let addr2 = Address::from([0x22; 20]);
+        let t0a = H256::from([0xA0; 32]);
+        let t0b = H256::from([0xB0; 32]);
+        let l = |a: Address, t: H256| evt_log(a, vec![t]);
+
+        // (slot, idx, number, tx_idx base, txs)
+        let blocks: Vec<(u64, i32, u64, usize, Vec<(H256, Vec<Log>)>)> = vec![
+            (
+                100,
+                0,
+                100,
+                0,
+                vec![(fixture_hash(0x01), vec![l(addr1, t0a)])],
+            ),
+            (
+                100,
+                1,
+                101,
+                10,
+                vec![(fixture_hash(0x02), vec![l(addr2, t0b)])],
+            ),
+            (
+                101,
+                0,
+                101,
+                20,
+                vec![(fixture_hash(0x03), vec![l(addr1, t0a)])],
+            ),
+            (
+                103,
+                0,
+                102,
+                30,
+                vec![(fixture_hash(0x04), vec![l(addr1, t0b)])],
+            ),
+            (
+                106,
+                0,
+                105,
+                40,
+                vec![(fixture_hash(0x05), vec![l(addr2, t0a)])],
+            ),
+            (
+                107,
+                0,
+                105,
+                50,
+                vec![(fixture_hash(0x06), vec![l(addr1, t0a)])],
+            ),
+            (
+                107,
+                1,
+                106,
+                60,
+                vec![(fixture_hash(0x07), vec![l(addr1, t0a), l(addr2, t0b)])],
+            ),
+            (
+                110,
+                0,
+                110,
+                70,
+                vec![
+                    (fixture_hash(0x08), vec![l(addr1, t0a)]),
+                    (fixture_hash(0x09), vec![l(addr2, t0a)]),
+                ],
+            ),
+            (
+                111,
+                0,
+                111,
+                80,
+                vec![(fixture_hash(0x0a), vec![l(addr1, t0b)])],
+            ),
+            (
+                112,
+                0,
+                111,
+                90,
+                vec![(fixture_hash(0x0b), vec![l(addr1, t0a)])],
+            ),
+            (
+                113,
+                0,
+                112,
+                100,
+                vec![(fixture_hash(0x0c), vec![l(addr2, t0b)])],
+            ),
+            (115, 0, 113, 110, vec![]),
+        ];
+        for (slot, idx, number, base, txs) in &blocks {
+            seed_block_at(
+                pool,
+                *slot,
+                *idx,
+                *number,
+                *base,
+                fixture_hash(0xB10C_0000 + slot * 16 + *idx as u64),
+                txs,
+            );
+        }
+        // Not produced yet: params stay NULL, so the number is NULL.
+        seed_slot(pool, 116);
+        diesel::sql_query(
+            "INSERT INTO eth_block (slot_number, slot_block_idx, block_gas_used, slot_timestamp) \
+             VALUES (116, 0, 0::NUMERIC, 0);",
+        )
+        .execute(&mut pool.get().unwrap())
+        .expect("insert pending eth_block");
+
+        (addr1, addr2, t0a, t0b)
+    }
+
+    fn hex_addr(a: Address) -> String {
+        format!("0x{a:x}")
+    }
+
+    fn hex_topic(t: H256) -> String {
+        format!("0x{t:x}")
+    }
+
+    /// The new function returns exactly the old function's rows, in the same order, for
+    /// windows with every kind of end: normal, ends in gaps, ends on tied numbers (several
+    /// blocks in a slot, a fork row beside the canonical one), empty block, empty range,
+    /// from > to, past the head. Address, topic and `max_rows` filters on top.
+    #[tokio::test]
+    async fn index_bounds_function_matches_the_old_one_on_edge_windows() {
+        let Some(testdb) = TestDb::create() else {
+            eprintln!(
+                "SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)"
+            );
+            return;
+        };
+        let pool = testdb.pool();
+        let (addr1, _addr2, t0a, _t0b) = seed_bounds_fixture(&pool);
+        let mut conn = pool.get().unwrap();
+
+        // (from, to, tx rows with no filter)
+        let windows: &[(i64, i64, usize)] = &[
+            (100, 113, 12), // the whole fixture, ends on stored numbers
+            (0, 1_000, 12), // ends far outside
+            (100, 100, 1),
+            (101, 101, 2), // number 101 at slots 100 and 101: lower end tied
+            (105, 105, 2), // tied, both rows in the window
+            (111, 111, 2), // number 111 at slots 111 and 112
+            (101, 105, 5), // tied at both ends
+            (102, 102, 1),
+            (103, 104, 0), // both ends in a gap of numbers
+            (103, 109, 3), // ends in gaps, rows inside
+            (107, 109, 0), // gap right after a stored number
+            (112, 200, 1), // the upper end runs past the head
+            (113, 113, 0), // an empty block
+            (114, 120, 0), // only the NULL-params row (slot 116) is beyond
+            (150, 160, 0), // past the head
+            (110, 100, 0), // from > to
+            (0, 0, 0),
+        ];
+        let filters = [
+            LogsFilter::none(),
+            LogsFilter {
+                addresses: Some(vec![hex_addr(addr1)]),
+                ..LogsFilter::none()
+            },
+            LogsFilter {
+                topic0: Some(vec![hex_topic(t0a)]),
+                ..LogsFilter::none()
+            },
+            LogsFilter {
+                addresses: Some(vec![hex_addr(addr1)]),
+                topic0: Some(vec![hex_topic(t0a)]),
+                max_rows: None,
+            },
+            LogsFilter {
+                max_rows: Some(1),
+                ..LogsFilter::none()
+            },
+            LogsFilter {
+                max_rows: Some(3),
+                ..LogsFilter::none()
+            },
+        ];
+
+        for &(from, to, expected) in windows {
+            for f in &filters {
+                let rows = same_rows_old_and_new(&mut conn, from, to, f);
+                if f.addresses.is_none() && f.topic0.is_none() {
+                    let cap = f.max_rows.map(|m| m as usize).unwrap_or(usize::MAX);
+                    assert_eq!(
+                        rows.len(),
+                        expected.min(cap),
+                        "window [{from}, {to}] with {f:?}: unexpected row count, the fixture changed"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Old against new over EVERY window of the fixture (24 x 24 block ranges, reversed ones
+    /// included) and four filters.
+    #[tokio::test]
+    async fn index_bounds_function_matches_the_old_one_over_generated_windows() {
+        let Some(testdb) = TestDb::create() else {
+            eprintln!(
+                "SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)"
+            );
+            return;
+        };
+        let pool = testdb.pool();
+        let (addr1, _addr2, t0a, _t0b) = seed_bounds_fixture(&pool);
+        let mut conn = pool.get().unwrap();
+
+        let filters = [
+            LogsFilter::none(),
+            LogsFilter {
+                addresses: Some(vec![hex_addr(addr1)]),
+                ..LogsFilter::none()
+            },
+            LogsFilter {
+                topic0: Some(vec![hex_topic(t0a)]),
+                ..LogsFilter::none()
+            },
+            LogsFilter {
+                max_rows: Some(3),
+                ..LogsFilter::none()
+            },
+            LogsFilter {
+                max_rows: Some(1),
+                ..LogsFilter::none()
+            },
+            LogsFilter {
+                max_rows: Some(2),
+                addresses: Some(vec![hex_addr(addr1)]),
+                topic0: None,
+            },
+            LogsFilter {
+                max_rows: Some(2),
+                topic0: Some(vec![hex_topic(t0a)]),
+                addresses: None,
+            },
+            LogsFilter {
+                max_rows: Some(2),
+                addresses: Some(vec![hex_addr(addr1), hex_addr(_addr2)]),
+                topic0: None,
+            },
+        ];
+        let mut non_empty = 0usize;
+        for from in 95..=118_i64 {
+            for to in 95..=118_i64 {
+                for f in &filters {
+                    if !same_rows_old_and_new(&mut conn, from, to, f).is_empty() {
+                        non_empty += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            non_empty > 400,
+            "the generated windows must mostly return rows, got {non_empty}"
+        );
+    }
+
+    // ---------- stop-at-cap body (migration 2026-11-04-000001_get_logs_stop_at_cap) ----------
+
+    /// Bulk fixture of `last - first + 1` slot-aligned blocks (number = slot), two txs each:
+    /// tx 0 logs (A, topic T0) and (A, T1); tx 1 logs (A, T0) and (B, T1). The tx 0 of every
+    /// fourth slot has receipt_params NULL (a candidate the real filters drop). The first log
+    /// of tx 0 in slot `last - 9` carries a rare topic R instead of T0. Returns
+    /// (A, B, T0, T1, R) as hex strings. Plain SQL.
+    fn seed_bulk(
+        pool: &PgPool,
+        first: i64,
+        last: i64,
+    ) -> (String, String, String, String, String) {
+        use diesel::connection::SimpleConnection;
+        let (a, b) = (
+            format!("0x{}", "aa".repeat(20)),
+            format!("0x{}", "bb".repeat(20)),
+        );
+        let (t0, t1, r) = (
+            format!("0x{}", "a0".repeat(32)),
+            format!("0x{}", "b0".repeat(32)),
+            format!("0x{}", "c0".repeat(32)),
+        );
+        pool.get()
+            .unwrap()
+            .batch_execute(&format!(
+                // Autovacuum off: a vacuum of the fresh table would mark its pages all-visible
+                // and an index-only scan then fetches no heap row, which the read counts use.
+                "ALTER TABLE evm_log SET (autovacuum_enabled = false); \
+                 CREATE TEMP TABLE bulk_tx AS \
+                   SELECT g AS slot, t, '0x'||md5('a'||g||'-'||t)||md5('b'||g||'-'||t) AS hash \
+                   FROM generate_series({first},{last}) g, generate_series(0,1) t; \
+                 INSERT INTO sol_slot (slot_number, parent_slot, status) \
+                   SELECT g, NULL, 'Confirmed'::SlotStatus FROM generate_series({first},{last}) g; \
+                 INSERT INTO eth_block (slot_number, slot_block_idx, block_gas_used, slot_timestamp, params) \
+                   SELECT g, 0, 0::NUMERIC, 0, (md5(g::text), NULL, g, 0)::BlockParams \
+                   FROM generate_series({first},{last}) g; \
+                 INSERT INTO evm_tx (tx_hash) SELECT hash FROM bulk_tx; \
+                 INSERT INTO evm_tx_result (slot_number, tx_hash, tx_result, receipt_params) \
+                   SELECT slot, hash, '{{}}'::jsonb, \
+                          CASE WHEN slot % 4 = 0 AND t = 0 THEN NULL ELSE '{{}}'::jsonb END \
+                   FROM bulk_tx; \
+                 INSERT INTO eth_block_txs (slot_number, slot_block_idx, tx_hash, tx_idx) \
+                   SELECT slot, 0, hash, t FROM bulk_tx; \
+                 INSERT INTO evm_log (slot_number, tx_hash, log_ordinal, address, topic0) \
+                   SELECT slot, hash, 0, '{a}', \
+                          CASE WHEN slot = {last} - 9 AND t = 0 THEN '{r}' ELSE '{t0}' END FROM bulk_tx \
+                   UNION ALL \
+                   SELECT slot, hash, 1, CASE WHEN t = 0 THEN '{a}' ELSE '{b}' END, '{t1}' FROM bulk_tx; \
+                 DROP TABLE bulk_tx; \
+                 ANALYZE evm_log; ANALYZE eth_block; ANALYZE evm_tx_result; ANALYZE eth_block_txs;"
+            ))
+            .expect("seed bulk fixture");
+        (a, b, t0, t1, r)
+    }
+
+    /// Old against new over the bulk fixture: windows x filters x caps, caps around the true
+    /// count included. Most calls hit the cap, drop candidates (receipt NULL) or both, so the
+    /// growing stream runs; the rows and their order must equal the old function's, and the
+    /// result length is min(true count, cap), which is exactly what the caller's overflow
+    /// check reads (cap + 1 rows = overflow).
+    #[tokio::test]
+    async fn stop_at_cap_matches_the_old_function_when_candidates_are_dropped_or_capped() {
+        let Some(testdb) = TestDb::create() else {
+            eprintln!(
+                "SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)"
+            );
+            return;
+        };
+        let pool = testdb.pool();
+        let (a, b, t0, t1, _r) = seed_bulk(&pool, 2000, 2599);
+        let mut conn = pool.get().unwrap();
+
+        let filter = |addresses: &[&str], topic0: &[&str], max_rows| LogsFilter {
+            addresses: (!addresses.is_empty())
+                .then(|| addresses.iter().map(|s| s.to_string()).collect()),
+            topic0: (!topic0.is_empty()).then(|| topic0.iter().map(|s| s.to_string()).collect()),
+            max_rows,
+        };
+        let windows = [
+            (2000, 2599),
+            (2001, 2598),
+            (2100, 2150),
+            (2300, 2300),
+            (2599, 3000),
+            (0, 1999),
+        ];
+        let (a, b, t0, t1) = (a.as_str(), b.as_str(), t0.as_str(), t1.as_str());
+        // Single values, several values, a repeated value, both at once.
+        let shapes: [(&[&str], &[&str]); 10] = [
+            (&[], &[]),
+            (&[a], &[]),
+            (&[b], &[]),
+            (&[], &[t0]),
+            (&[], &[t1]),
+            (&[a], &[t1]),
+            (&[a, b], &[]),
+            (&[b, a, a], &[]),
+            (&[], &[t0, t1]),
+            (&[a, b], &[t1]),
+        ];
+        let mut capped = 0;
+        for (from, to) in windows {
+            for &(addr, topic) in &shapes {
+                let all =
+                    call_logs_fn(&mut conn, NEW_LOGS_FN, from, to, &filter(addr, topic, None));
+                let true_n = all.len() as i64;
+                let mut caps = vec![
+                    1,
+                    2,
+                    7,
+                    50,
+                    199,
+                    200,
+                    201,
+                    1000,
+                    true_n - 1,
+                    true_n,
+                    true_n + 1,
+                ];
+                caps.retain(|c| *c >= 1);
+                for cap in caps {
+                    let rows =
+                        same_rows_old_and_new(&mut conn, from, to, &filter(addr, topic, Some(cap)));
+                    assert_eq!(
+                        rows.len() as i64,
+                        true_n.min(cap),
+                        "window [{from}, {to}] {addr:?} {topic:?} cap {cap}"
+                    );
+                    capped += (cap < true_n) as usize;
+                }
+            }
+        }
+        assert!(
+            capped > 100,
+            "the cap must bite in many calls, got {capped}"
+        );
+        // 600 slots x 2 txs, minus the 150 receipt-less ones, are 1,050 result rows for A.
+        let mut a_all = |cap| {
+            call_logs_fn(
+                &mut conn,
+                NEW_LOGS_FN,
+                2000,
+                2599,
+                &filter(&[a], &[], Some(cap)),
+            )
+            .len()
+        };
+        assert_eq!((a_all(1049), a_all(1050), a_all(1051)), (1049, 1050, 1050));
+    }
+
+    /// `get_logs_with_limit` with the setting on and off: Ok with the same logs, or the same
+    /// overflow error, at caps below, at and above the true count of tx rows. Some candidate
+    /// txs lose their receipt and some windows cut blocks off at the ends, so more txs match
+    /// than come back: no false overflow, and no missed one.
+    #[tokio::test]
+    async fn get_logs_overflow_is_exact_with_the_setting_on() {
+        let Some(testdb) = TestDb::create() else {
+            eprintln!(
+                "SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)"
+            );
+            return;
+        };
+        let pool = testdb.pool();
+        let (addr1, _addr2, t0a, _t0b) = seed_bounds_fixture(&pool);
+        diesel::sql_query(format!(
+            "UPDATE evm_tx_result SET receipt_params = NULL WHERE tx_hash IN ('0x{:x}', '0x{:x}')",
+            fixture_hash(0x04),
+            fixture_hash(0x07)
+        ))
+        .execute(&mut pool.get().unwrap())
+        .expect("drop two receipts");
+        let off = TransactionStorage::new(pool.clone());
+        let on = TransactionStorage::new(pool.clone()).with_get_logs_index_bounds(true);
+
+        let mut overflowed = 0;
+        let mut at_cap = 0;
+        for (from, to) in [
+            (100u64, 113u64),
+            (101, 111),
+            (102, 106),
+            (105, 105),
+            (0, 1_000),
+        ] {
+            for (addresses, topics) in [
+                (vec![], vec![]),
+                (vec![addr1], vec![]),
+                (vec![], vec![Some(vec![t0a])]),
+            ] {
+                // The true number of tx rows: the old function without a cap.
+                let f = LogsFilter {
+                    addresses: (!addresses.is_empty())
+                        .then(|| addresses.iter().map(|a| hex_addr(*a)).collect()),
+                    topic0: (!topics.is_empty()).then(|| vec![hex_topic(t0a)]),
+                    max_rows: None,
+                };
+                let true_n = call_logs_fn(
+                    &mut pool.get().unwrap(),
+                    OLD_LOGS_FN,
+                    from as i64,
+                    to as i64,
+                    &f,
+                )
+                .len();
+                for cap in (true_n.saturating_sub(1)..=true_n + 2).filter(|c| *c >= 1) {
+                    let args = (
+                        U64::from(from),
+                        U64::from(to),
+                        &addresses[..],
+                        &topics[..],
+                        Some(cap),
+                    );
+                    let a = off
+                        .get_logs_with_limit(args.0, args.1, args.2, args.3, args.4)
+                        .await;
+                    let b = on
+                        .get_logs_with_limit(args.0, args.1, args.2, args.3, args.4)
+                        .await;
+                    assert_eq!(
+                        b.is_err(),
+                        true_n > cap,
+                        "window [{from}, {to}] true {true_n} cap {cap}"
+                    );
+                    match (a, b) {
+                        (Ok(a), Ok(b)) => assert_eq!(a, b),
+                        (Err(a), Err(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}")),
+                        (a, b) => panic!("setting off {a:?} and on {b:?} differ"),
+                    }
+                    overflowed += (true_n > cap) as usize;
+                    at_cap += (true_n == cap) as usize;
+                }
+            }
+        }
+        assert!(
+            overflowed > 5 && at_cap > 5,
+            "overflow {overflowed}, at cap {at_cap}"
+        );
+    }
+
+    /// Rows of `evm_log` read by one call of `function`, from the transaction-level
+    /// statistics (sequential reads plus index fetches), with sequential scans disabled so the
+    /// small test table is read through its indexes as a large one is.
+    fn evm_log_rows_read(
+        conn: &mut PgConnection,
+        function: &str,
+        from: i64,
+        to: i64,
+        f: &LogsFilter,
+    ) -> (usize, i64) {
+        use diesel::{connection::SimpleConnection, Connection as _};
+        #[derive(QueryableByName)]
+        struct Reads {
+            #[diesel(sql_type = BigInt)]
+            n: i64,
+        }
+        // The statistics counters are cumulative over the session, so read them before and
+        // after the call.
+        let reads = |c: &mut PgConnection| -> Result<i64, diesel::result::Error> {
+            Ok(diesel::sql_query(
+                "SELECT coalesce(sum(coalesce(seq_tup_read, 0) + coalesce(idx_tup_fetch, 0)), 0)::BIGINT AS n \
+                 FROM pg_stat_xact_all_tables WHERE relid = 'evm_log'::regclass",
+            )
+            .get_result::<Reads>(c)?
+            .n)
+        };
+        conn.transaction::<_, diesel::result::Error, _>(|c| {
+            c.batch_execute("SET LOCAL enable_seqscan = off")?;
+            let before = reads(c)?;
+            let rows = call_logs_fn(c, function, from, to, f).len();
+            Ok((rows, reads(c)? - before))
+        })
+        .expect("measure evm_log reads")
+    }
+
+    /// The scan stops early: over a window with 1,800 matching log rows for A and 1,200 for T1,
+    /// a call capped at 20 reads about a hundred `evm_log` rows with the new function and every
+    /// match with the old one (the control, which also proves the counter counts).
+    #[tokio::test]
+    async fn stop_at_cap_reads_evm_log_rows_in_proportion_to_the_cap() {
+        let Some(testdb) = TestDb::create() else {
+            eprintln!(
+                "SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)"
+            );
+            return;
+        };
+        let pool = testdb.pool();
+        let (a, _b, t0, t1, r) = seed_bulk(&pool, 2000, 2599);
+        let mut conn = pool.get().unwrap();
+        for f in [
+            LogsFilter {
+                addresses: Some(vec![a.clone()]),
+                topic0: None,
+                max_rows: Some(20),
+            },
+            LogsFilter {
+                addresses: None,
+                topic0: Some(vec![t1]),
+                max_rows: Some(20),
+            },
+            LogsFilter {
+                addresses: None,
+                topic0: None,
+                max_rows: Some(20),
+            },
+        ] {
+            let (new_rows, new_read) = evm_log_rows_read(&mut conn, NEW_LOGS_FN, 2000, 2599, &f);
+            let (old_rows, old_read) = evm_log_rows_read(&mut conn, OLD_LOGS_FN, 2000, 2599, &f);
+            assert_eq!((new_rows, old_rows), (20, 20));
+            assert!(
+                old_read >= 1_000,
+                "control: the old function reads every match, got {old_read} for {f:?}"
+            );
+            assert!(
+                new_read <= 300,
+                "the new function must stop near the cap, read {new_read} rows for {f:?}"
+            );
+        }
+
+        // Address A with a topic that one of its logs carries: the address stream cannot find
+        // 20 survivors, so the budget (4 x 20 index rows) ends step 2 and step 3 reads the
+        // window as the old function does. The new function reads no more than the old one
+        // plus the two rounds of step 2: 100 rows (slack 20).
+        let rare = LogsFilter {
+            addresses: Some(vec![a]),
+            topic0: Some(vec![r]),
+            max_rows: Some(20),
+        };
+        let (new_rows, new_read) = evm_log_rows_read(&mut conn, NEW_LOGS_FN, 2000, 2599, &rare);
+        let (old_rows, old_read) = evm_log_rows_read(&mut conn, OLD_LOGS_FN, 2000, 2599, &rare);
+        assert_eq!((new_rows, old_rows), (1, 1));
+        assert!(
+            new_read <= old_read + 120,
+            "address + rare topic: new read {new_read} rows, old {old_read}"
+        );
+
+        // A hot address whose txs carry 5 of its logs each: 200 txs, 1,000 rows. Nothing is
+        // rejected, so the extra logs must not spend the budget: k grows until 20 txs survive
+        // and the call reads far fewer rows than the old function.
+        use diesel::connection::SimpleConnection;
+        let c_addr = format!("0x{}", "cc".repeat(20));
+        conn.batch_execute(&format!(
+            "CREATE TEMP TABLE multi_tx AS \
+               SELECT g AS slot, '0x'||md5('c'||g)||md5('d'||g) AS hash \
+               FROM generate_series(3000,3199) g; \
+             INSERT INTO sol_slot (slot_number, parent_slot, status) \
+               SELECT slot, NULL, 'Confirmed'::SlotStatus FROM multi_tx; \
+             INSERT INTO eth_block (slot_number, slot_block_idx, block_gas_used, slot_timestamp, params) \
+               SELECT slot, 0, 0::NUMERIC, 0, (md5(slot::text), NULL, slot, 0)::BlockParams FROM multi_tx; \
+             INSERT INTO evm_tx (tx_hash) SELECT hash FROM multi_tx; \
+             INSERT INTO evm_tx_result (slot_number, tx_hash, tx_result, receipt_params) \
+               SELECT slot, hash, '{{}}'::jsonb, '{{}}'::jsonb FROM multi_tx; \
+             INSERT INTO eth_block_txs (slot_number, slot_block_idx, tx_hash, tx_idx) \
+               SELECT slot, 0, hash, 0 FROM multi_tx; \
+             INSERT INTO evm_log (slot_number, tx_hash, log_ordinal, address, topic0) \
+               SELECT slot, hash, o, '{c_addr}', '{t0}' FROM multi_tx, generate_series(0,4) o; \
+             DROP TABLE multi_tx; ANALYZE evm_log; ANALYZE eth_block;"
+        ))
+        .expect("seed multi-log txs");
+        let multi = LogsFilter {
+            addresses: Some(vec![c_addr]),
+            topic0: None,
+            max_rows: Some(20),
+        };
+        assert_eq!(same_rows_old_and_new(&mut conn, 3000, 3199, &multi).len(), 20);
+        let (_, new_read) = evm_log_rows_read(&mut conn, NEW_LOGS_FN, 3000, 3199, &multi);
+        let (_, old_read) = evm_log_rows_read(&mut conn, OLD_LOGS_FN, 3000, 3199, &multi);
+        assert!(old_read >= 900, "control: old read {old_read} rows");
+        assert!(
+            new_read * 2 < old_read,
+            "5 logs per tx: new read {new_read} rows, old {old_read}"
+        );
+    }
+
+    /// `get_logs_index_bounds` through `TransactionStorage::get_logs`: on and off return the
+    /// same logs; off calls the old function and on calls the new one (dropping one function
+    /// breaks exactly the setting that calls it).
+    #[tokio::test]
+    async fn get_logs_index_bounds_setting_picks_the_function() {
+        let Some(testdb) = TestDb::create() else {
+            eprintln!(
+                "SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)"
+            );
+            return;
+        };
+        let pool = testdb.pool();
+        let (addr1, _addr2, t0a, _t0b) = seed_bounds_fixture(&pool);
+        let off = TransactionStorage::new(pool.clone());
+        let on = TransactionStorage::new(pool.clone()).with_get_logs_index_bounds(true);
+
+        for (from, to) in [
+            (100u64, 113u64),
+            (101, 105),
+            (103, 104),
+            (110, 100),
+            (150, 160),
+        ] {
+            for (addresses, topics) in [
+                (vec![], vec![]),
+                (vec![addr1], vec![]),
+                (vec![], vec![Some(vec![t0a])]),
+            ] {
+                let a = off
+                    .get_logs(U64::from(from), U64::from(to), &addresses, &topics)
+                    .await
+                    .unwrap();
+                let b = on
+                    .get_logs(U64::from(from), U64::from(to), &addresses, &topics)
+                    .await
+                    .unwrap();
+                assert_eq!(a, b, "window [{from}, {to}]: setting on and off differ");
+            }
+        }
+        assert!(
+            !off.get_logs(U64::from(100), U64::from(113), &[], &[])
+                .await
+                .unwrap()
+                .is_empty(),
+            "the fixture must return logs"
+        );
+
+        // Without the new function only the setting-on path breaks.
+        let drop_fn = |pool: &PgPool, name: &str| {
+            diesel::sql_query(format!(
+                "DROP FUNCTION {name}(BIGINT, BIGINT, TEXT[], TEXT[], TEXT[], TEXT[], TEXT[], BIGINT)"
+            ))
+            .execute(&mut pool.get().unwrap())
+            .expect("drop function");
+        };
+        drop_fn(&pool, NEW_LOGS_FN);
+        assert!(off
+            .get_logs(U64::from(100), U64::from(113), &[], &[])
+            .await
+            .is_ok());
+        assert!(on
+            .get_logs(U64::from(100), U64::from(113), &[], &[])
+            .await
+            .is_err());
+
+        // Without the old function only the setting-off path breaks.
+        let testdb2 = TestDb::create().expect("second test db");
+        let pool2 = testdb2.pool();
+        seed_bounds_fixture(&pool2);
+        drop_fn(&pool2, OLD_LOGS_FN);
+        let off2 = TransactionStorage::new(pool2.clone());
+        let on2 = TransactionStorage::new(pool2.clone()).with_get_logs_index_bounds(true);
+        assert!(off2
+            .get_logs(U64::from(100), U64::from(113), &[], &[])
+            .await
+            .is_err());
+        assert!(on2
+            .get_logs(U64::from(100), U64::from(113), &[], &[])
+            .await
+            .is_ok());
+    }
+
+    /// No Postgres needed: with the setting off the statement is the old function's call, byte
+    /// for byte; on, it is the new function's.
+    #[test]
+    fn get_logs_sql_off_is_the_old_function() {
+        assert_eq!(
+            get_logs_sql(false),
+            "SELECT * FROM get_logs_for_block_range_filtered($1, $2, $3, $4, $5, $6, $7, $8)"
+        );
+        assert_eq!(
+            get_logs_sql(true),
+            "SELECT * FROM get_logs_for_block_range_filtered_index_bounds($1, $2, $3, $4, $5, $6, $7, $8)"
+        );
+    }
+
+    /// The bounds read only the two ends of the window. Runs the `bounds` statement shipped in
+    /// the migration over a 3,000-block window with scans forced onto indexes: the plan must be
+    /// two ordered index lookups with LIMIT, no sequential scan, and no node may read more than
+    /// a handful of rows. (No control against the old statement: on a small table the planner
+    /// may answer its min/max from the primary key, so its plan does not show the cost.)
+    #[tokio::test]
+    async fn index_bounds_read_only_the_window_ends() {
+        use diesel::connection::SimpleConnection;
+        let Some(testdb) = TestDb::create() else {
+            eprintln!(
+                "SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)"
+            );
+            return;
+        };
+        let pool = testdb.pool();
+        let mut conn = pool.get().unwrap();
+        conn.batch_execute(
+            "INSERT INTO sol_slot (slot_number, parent_slot, status) \
+               SELECT g, NULL, 'Confirmed'::SlotStatus FROM generate_series(1000, 3999) g; \
+             INSERT INTO eth_block (slot_number, slot_block_idx, block_gas_used, slot_timestamp, params) \
+               SELECT g, 0, 0::NUMERIC, 0, (md5(g::text), NULL, g, 0)::BlockParams \
+               FROM generate_series(1000, 3999) g; \
+             ANALYZE eth_block;",
+        )
+        .expect("seed 3,000 blocks");
+
+        // The statement from the migration itself, so the test cannot drift from what ships.
+        let migration = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+            "src/indexer/pg_storage/migrations/2026-11-04-000000_get_logs_index_bounds/up.sql",
+        ))
+        .expect("migration readable");
+        let start = migration
+            .find("WITH low_end AS MATERIALIZED (")
+            .expect("low_end CTE in the migration");
+        let end = migration
+            .find("matched AS MATERIALIZED (")
+            .expect("matched CTE in the migration");
+        let ctes = migration[start..end]
+            .trim_end()
+            .trim_end_matches(',')
+            .replace("from_block", "1000")
+            .replace("to_block", "3999");
+        let new_bounds = format!("{ctes} SELECT lo, hi FROM bounds");
+
+        // EXPLAIN cannot be selected from, so wrap it in a function on this connection.
+        conn.batch_execute(
+            "SET enable_seqscan = off; SET enable_bitmapscan = off; \
+             SET max_parallel_workers_per_gather = 0; \
+             CREATE FUNCTION pg_temp.explain_lines(q text) RETURNS SETOF text AS $$ \
+             DECLARE r record; \
+             BEGIN \
+               FOR r IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) ' || q LOOP \
+                 RETURN NEXT r.\"QUERY PLAN\"; \
+               END LOOP; \
+             END $$ LANGUAGE plpgsql;",
+        )
+        .expect("session settings and explain helper");
+
+        #[derive(QueryableByName)]
+        struct Line {
+            #[diesel(sql_type = Text)]
+            line: String,
+        }
+        let mut plan = |q: &str| -> Vec<String> {
+            diesel::sql_query("SELECT t.x AS line FROM pg_temp.explain_lines($1) AS t(x)")
+                .bind::<Text, _>(q.to_string())
+                .load::<Line>(&mut conn)
+                .expect("explain")
+                .into_iter()
+                .map(|l| l.line)
+                .collect()
+        };
+        // Largest `rows=N` (actual rows; also "rows=1.00" on newer Postgres) over the plan.
+        let max_rows = |lines: &[String]| -> u64 {
+            lines
+                .iter()
+                .filter_map(|l| l.split("rows=").nth(1))
+                .filter_map(|r| {
+                    r.chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+        };
+
+        let new_plan = plan(&new_bounds);
+        let new_text = new_plan.join("\n");
+        assert!(
+            new_text.contains("Scan using eth_block_number")
+                && new_text.contains("Scan Backward using eth_block_number"),
+            "expected one ascending and one descending lookup on eth_block_number:\n{new_text}"
+        );
+        assert!(
+            !new_text.contains("Seq Scan"),
+            "no sequential scan expected:\n{new_text}"
+        );
+        assert!(
+            new_text.matches("Limit").count() >= 2,
+            "both ends must be LIMIT 1 lookups:\n{new_text}"
+        );
+        assert!(
+            max_rows(&new_plan) <= 4,
+            "the bounds must read only the window ends, a node read more rows:\n{new_text}"
+        );
+
+        // The shipped body (2026-11-04-000001) reads the two ends with one statement each;
+        // the same statements, taken from that migration, must show the same plan shape.
+        let shipped = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+            "src/indexer/pg_storage/migrations/2026-11-04-000001_get_logs_stop_at_cap/up.sql",
+        ))
+        .expect("stop-at-cap migration readable");
+        for (into, scan) in [
+            ("SELECT min(eb.slot_number) INTO v_lo", "Scan using eth_block_number"),
+            ("SELECT max(eb.slot_number) INTO v_hi", "Scan Backward using eth_block_number"),
+        ] {
+            let start = shipped.find(into).expect("bounds statement in the migration");
+            let stmt = shipped[start..start + shipped[start..].find(';').unwrap()]
+                .replace(" INTO v_lo", "")
+                .replace(" INTO v_hi", "")
+                .replace("from_block", "1000")
+                .replace("to_block", "3999");
+            let lines = plan(&stmt);
+            let text = lines.join("\n");
+            assert!(text.contains(scan), "expected `{scan}`:\n{stmt}\n{text}");
+            assert!(!text.contains("Seq Scan"), "no sequential scan:\n{text}");
+            assert!(text.contains("Limit"), "the end must be a LIMIT 1 lookup:\n{text}");
+            assert!(
+                max_rows(&lines) <= 4,
+                "the bounds must read only the window ends:\n{text}"
+            );
+        }
+    }
+
     /// Overflow guard: when more tx rows match than the cap allows, the read
     /// must ERROR (the proxy maps it to a paginate-please RPC error) instead of
     /// materializing an unbounded result set — an observed testnet OOM mode.
@@ -2593,6 +4143,128 @@ mod test {
             .await
             .expect("cap not exceeded");
         assert_eq!(logs.len(), 3);
+    }
+
+    /// Three blocks of one tx each, four logs per tx, all from `addr`: 12 matching logs in 3
+    /// tx rows: few receipts, many logs.
+    fn seed_many_logs(pool: &PgPool, data_len: usize) -> Address {
+        let addr = Address::from([0x44; 20]);
+        for n in 0..3u64 {
+            let log = Log {
+                data: ethers::types::Bytes::from(vec![0u8; data_len]),
+                ..evt_log(addr, vec![H256::from_low_u64_be(0xAA)])
+            };
+            seed_logged_block(
+                pool,
+                400 + n,
+                &[(H256::from_low_u64_be(0x4000 + n), vec![log; 4])],
+            );
+        }
+        addr
+    }
+
+    /// The tx-row cap counts receipts; `get_logs_max_logs` counts the logs inside them. 3
+    /// receipts under a tx cap of 10 pass the row check, 12 logs do not pass a log cap of
+    /// 11. At the cap it is fine, and with the setting off nothing changes.
+    #[tokio::test]
+    async fn get_logs_max_logs_bounds_matching_logs_not_tx_rows() {
+        let Some(testdb) = TestDb::create() else {
+            eprintln!(
+                "SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)"
+            );
+            return;
+        };
+        let pool = testdb.pool();
+        let addr = seed_many_logs(&pool, 0);
+        async fn run(s: &TransactionStorage, a: Address) -> ProgramResult<Vec<Log>> {
+            s.get_logs_with_limit(U64::from(400), U64::from(402), &[a], &[], Some(10))
+                .await
+        }
+
+        let off = TransactionStorage::new(pool.clone());
+        let baseline = run(&off, addr).await.expect("3 tx rows under a cap of 10");
+        assert_eq!(baseline.len(), 12);
+
+        let at_cap = TransactionStorage::new(pool.clone()).with_get_logs_limits(Some(12), None);
+        assert_eq!(
+            run(&at_cap, addr).await.expect("exactly at the cap"),
+            baseline
+        );
+
+        let over = TransactionStorage::new(pool.clone()).with_get_logs_limits(Some(11), None);
+        let err = run(&over, addr)
+            .await
+            .expect_err("12 logs over a cap of 11");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("returned more than 11 logs"),
+            "must carry the proxy's overflow marker and name the cap: {msg}"
+        );
+    }
+
+    /// `get_logs_max_response_bytes` bounds the estimated JSON size of the matching logs.
+    #[tokio::test]
+    async fn get_logs_max_response_bytes_bounds_the_response() {
+        let Some(testdb) = TestDb::create() else {
+            eprintln!(
+                "SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)"
+            );
+            return;
+        };
+        let pool = testdb.pool();
+        let addr = seed_many_logs(&pool, 100);
+        let each = estimated_log_response_bytes(&Log {
+            data: ethers::types::Bytes::from(vec![0u8; 100]),
+            ..evt_log(addr, vec![H256::zero()])
+        });
+        assert_eq!(each, 420 + 69 + 200);
+        let total = 12 * each;
+
+        let get = |cap: Option<usize>| {
+            let s = TransactionStorage::new(pool.clone()).with_get_logs_limits(None, cap);
+            async move {
+                s.get_logs_with_limit(U64::from(400), U64::from(402), &[addr], &[], None)
+                    .await
+            }
+        };
+        assert_eq!(get(None).await.expect("no cap").len(), 12);
+        assert_eq!(
+            get(Some(total)).await.expect("exactly at the cap").len(),
+            12
+        );
+        let err = get(Some(total - 1)).await.expect_err("one byte over");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains(&format!("returned more than {} bytes of logs", total - 1)),
+            "{msg}"
+        );
+    }
+
+    /// The startup guard for `get_logs_index_bounds`: passes on an empty table and on slot-aligned
+    /// blocks, refuses once any block number differs from its slot, and names the row.
+    #[tokio::test]
+    async fn index_bounds_guard_refuses_a_chain_whose_numbers_are_not_slots() {
+        let Some(testdb) = TestDb::create() else {
+            eprintln!(
+                "SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)"
+            );
+            return;
+        };
+        let pool = testdb.pool();
+        let guard = || super::super::EthereumBlockStorage::ensure_block_numbers_equal_slots(&pool);
+        guard().expect("empty eth_block is fine");
+
+        seed_logged_block(&pool, 600, &[]);
+        seed_logged_block(&pool, 601, &[]);
+        guard().expect("slot-aligned blocks are fine");
+
+        seed_block_at(&pool, 700, 0, 699, 0, H256::from_low_u64_be(0xBAD), &[]);
+        let err = guard().expect_err("number 699 in slot 700");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("block number 699 in slot 700"),
+            "the error must name the offending row: {msg}"
+        );
     }
 
     /// Unit guard for the read helper: once the storage layer already knows the
@@ -2730,6 +4402,7 @@ mod test {
                 legs: vec![],
                 origination: Origination::Ecdsa,
                 solana_signer: None,
+                signing_hash: None,
             }],
             eth_blocks: vec![],
             slot_aligned: false,
@@ -2831,6 +4504,7 @@ mod test {
                 legs: vec![],
                 origination: Origination::SolanaUnsigned,
                 solana_signer: Some(signer),
+                signing_hash: None,
             }],
             eth_blocks: vec![],
             slot_aligned: false,
@@ -2956,6 +4630,7 @@ mod test {
                 legs: vec![],
                 origination: Origination::Ecdsa,
                 solana_signer: None,
+                signing_hash: None,
             }],
             eth_blocks: vec![],
             slot_aligned: false,
@@ -3011,6 +4686,487 @@ mod test {
             "pending-block signed tx hash must stay the standard keccak(rlp) — \
              the canonical-hash override is a no-op for ecdsa (canonical == keccak(rlp))"
         );
+    }
+
+    /// `finalized` is the newest produced block in a Solana slot the indexer marked
+    /// Finalized, never above `latest`; `safe` is `latest`. Fixture: blocks 1..=5 in
+    /// slots 100, 101, 102 (two blocks), 104; slot 103 is empty bar an unproduced block.
+    #[tokio::test]
+    async fn finalized_and_safe_tags_follow_the_finalized_slot() {
+        use {crate::client::resolve_block_tag, crate::indexer::EthereumBlockStorage as _, ethers::types::BlockNumber};
+        let Some(testdb) = TestDb::create() else {
+            eprintln!("SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)");
+            return;
+        };
+        let pool = testdb.pool();
+        let storage = EthereumBlockStorage::new(pool.clone());
+        let insert_block = |slot: i64, idx: i32, number: Option<i64>| {
+            seed_slot(&pool, slot);
+            let params = match number {
+                Some(n) => format!("('0xb{n}', '0xa{n}', {n}, 0)::BlockParams"),
+                None => "NULL".to_string(),
+            };
+            diesel::sql_query(format!(
+                "INSERT INTO eth_block (slot_number, slot_block_idx, block_gas_used, slot_timestamp, params) \
+                 VALUES ({slot}, {idx}, 0::NUMERIC, 0, {params});"
+            ))
+            .execute(&mut pool.get().unwrap())
+            .expect("insert eth_block");
+        };
+        insert_block(100, 0, Some(1));
+        insert_block(101, 0, Some(2));
+        insert_block(102, 0, Some(3));
+        insert_block(102, 1, Some(4));
+        insert_block(103, 0, None);
+        insert_block(104, 0, Some(5));
+        let tag = |t: BlockNumber| {
+            let storage: &dyn crate::indexer::EthereumBlockStorage = &storage;
+            async move { resolve_block_tag(Some(storage), t, true).await.unwrap().unwrap().as_u64() }
+        };
+
+        // Nothing finalized yet: no record, `finalized` answers genesis.
+        assert_eq!(storage.finalized_block().await.unwrap(), None);
+        assert_eq!(tag(BlockNumber::Finalized).await, 0);
+
+        diesel::sql_query("UPDATE sol_slot SET status = 'Finalized'::SlotStatus WHERE slot_number <= 103")
+            .execute(&mut pool.get().unwrap())
+            .expect("finalize slots");
+        assert_eq!(storage.finalized_block().await.unwrap(), Some(U64::from(4u64)));
+        assert_eq!(tag(BlockNumber::Finalized).await, 4);
+        assert_eq!(tag(BlockNumber::Latest).await, 5);
+        assert_eq!(tag(BlockNumber::Safe).await, 5);
+
+        diesel::sql_query("UPDATE sol_slot SET status = 'Finalized'::SlotStatus WHERE slot_number = 104")
+            .execute(&mut pool.get().unwrap())
+            .expect("finalize slot 104");
+        assert_eq!(tag(BlockNumber::Finalized).await, 5);
+    }
+
+    // ---------- receipt logIndex (`receipt_log_index_fix`) ----------
+
+    /// `new_receipt` with the setting off keeps the old number; on, it is the block-wide index
+    /// `eth_getLogs` uses.
+    #[test]
+    fn receipt_log_index_fix_counts_each_log_once() {
+        let mut result = dummy_tx_result(1);
+        result.logs = vec![evt_log(Address::from([1; 20]), vec![]); 3];
+        let params = ReceiptParams {
+            blockhash: H256::zero(),
+            block_number: U64::from(1),
+            tx_index: 1,
+            block_gas_used: U256::zero(),
+            first_log_index: U256::from(4),
+        };
+        let tx = Transaction::default();
+        let log_indexes = |fix: bool| -> Vec<u64> {
+            new_receipt(&tx, result.clone(), params.clone(), fix)
+                .logs
+                .iter()
+                .map(|log| log.log_index.expect("log index").as_u64())
+                .collect()
+        };
+
+        assert_eq!(log_indexes(false), vec![4, 6, 8], "today's numbers");
+        assert_eq!(log_indexes(true), vec![4, 5, 6]);
+    }
+
+    /// A creation by a known sender names its contract address; one recorded with the
+    /// unknown (zero) sender of an ambiguous CPI call names none, as the address
+    /// derives from a sender the indexer does not know.
+    #[test]
+    fn receipt_names_no_contract_address_for_the_unknown_sender() {
+        let result = dummy_tx_result(1);
+        let params = ReceiptParams {
+            blockhash: H256::zero(),
+            block_number: U64::from(1),
+            tx_index: 0,
+            block_gas_used: U256::zero(),
+            first_log_index: U256::zero(),
+        };
+        let mut tx = Transaction {
+            from: Address::from([7; 20]),
+            to: None,
+            ..Default::default()
+        };
+        let known = new_receipt(&tx, result.clone(), params.clone(), true);
+        assert_eq!(known.contract_address, indexer::calc_contract_address(&tx.from, &tx.to, &tx.nonce));
+        assert!(known.contract_address.is_some());
+
+        tx.from = Address::zero();
+        let unknown = new_receipt(&tx, result, params, true);
+        assert_eq!(unknown.from, Address::zero());
+        assert_eq!(unknown.contract_address, None);
+    }
+
+    /// The (tx hash, logIndex) of each log, in order.
+    fn tx_and_log_index<'a>(logs: impl Iterator<Item = &'a Log>) -> Vec<(H256, u64)> {
+        logs.map(|log| {
+            (
+                log.transaction_hash.expect("tx hash"),
+                log.log_index.expect("log index").as_u64(),
+            )
+        })
+        .collect()
+    }
+
+    /// In a block of two txs (4 logs, then 5), every receipt log carries the `logIndex`
+    /// `eth_getLogs` gives the same log, through `get_block_receipts` and
+    /// `get_transaction_receipt`. With the setting off the receipts keep today's numbers.
+    #[tokio::test]
+    async fn receipt_log_index_equals_get_logs_log_index_with_the_fix_on() {
+        let Some(testdb) = TestDb::create() else {
+            eprintln!(
+                "SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)"
+            );
+            return;
+        };
+        let pool = testdb.pool();
+
+        let addr = Address::from([0x44; 20]);
+        let tx_a = H256::from_low_u64_be(0xAA);
+        let tx_b = H256::from_low_u64_be(0xBB);
+        let logs_of = |fills: std::ops::RangeInclusive<u8>| -> Vec<Log> {
+            fills
+                .map(|n| evt_log(addr, vec![H256::from([n; 32])]))
+                .collect()
+        };
+        seed_logged_block(
+            &pool,
+            700,
+            &[(tx_a, logs_of(1..=4)), (tx_b, logs_of(5..=9))],
+        );
+
+        // The seeded rows carry no RLP; receipts decode the tx from it.
+        let tx = Transaction {
+            nonce: U256::from(7),
+            to: Some(Address::from([0xab; 20])),
+            gas: U256::from(1_500_000),
+            transaction_type: Some(U64::from(2)),
+            max_fee_per_gas: Some(U256::zero()),
+            max_priority_fee_per_gas: Some(U256::zero()),
+            access_list: Some(Default::default()),
+            chain_id: Some(U256::from(1001)),
+            v: U64::zero(),
+            r: U256::zero(),
+            s: U256::zero(),
+            ..Default::default()
+        };
+        for hash in [tx_a, tx_b] {
+            diesel::sql_query("UPDATE evm_tx SET rlp = $1 WHERE tx_hash = $2;")
+                .bind::<Binary, _>(tx.rlp().to_vec())
+                .bind::<VarChar, _>(format!("0x{:x}", hash))
+                .execute(&mut pool.get().unwrap())
+                .expect("set rlp");
+        }
+
+        let block = U64::from(700);
+
+        let from_get_logs = TransactionStorage::new(pool.clone())
+            .get_logs(block, block, &[], &[])
+            .await
+            .expect("get_logs");
+        let from_get_logs = tx_and_log_index(from_get_logs.iter());
+        assert_eq!(from_get_logs.len(), 9);
+        assert_eq!(
+            from_get_logs.iter().map(|(_, i)| *i).collect::<Vec<_>>(),
+            (0..9).collect::<Vec<_>>()
+        );
+
+        let fixed = TransactionStorage::new(pool.clone()).with_receipt_log_index_fix(true);
+        let receipts = fixed
+            .get_block_receipts(block)
+            .await
+            .expect("get_block_receipts")
+            .expect("block present");
+        assert_eq!(
+            tx_and_log_index(receipts.iter().flat_map(|receipt| receipt.logs.iter())),
+            from_get_logs,
+            "block receipts and eth_getLogs must agree on every logIndex"
+        );
+        let receipt_b = fixed
+            .get_transaction_receipt(&tx_b)
+            .await
+            .expect("get_transaction_receipt")
+            .expect("receipt present");
+        assert_eq!(
+            tx_and_log_index(receipt_b.logs.iter()),
+            from_get_logs[4..].to_vec()
+        );
+
+        // Setting off: the numbers receipts have today.
+        let setting_off = TransactionStorage::new(pool.clone())
+            .get_block_receipts(block)
+            .await
+            .expect("get_block_receipts")
+            .expect("block present");
+        assert_eq!(
+            tx_and_log_index(setting_off.iter().flat_map(|receipt| receipt.logs.iter()))
+                .iter()
+                .map(|(_, i)| *i)
+                .collect::<Vec<_>>(),
+            vec![0, 2, 4, 6, 4, 6, 8, 10, 12]
+        );
+    }
+
+    /// The alias rows of the sender-bound id (`evm_tx_v1_alias`) and the old-id lookup
+    /// (`solana_v1_old_id_lookup`).
+    mod solana_v1_alias {
+        use super::*;
+        use solana_sdk::signature::Signature as SolSignature;
+
+        const SLOT: u64 = 5000;
+
+        fn sig(n: u8) -> SolSignature {
+            SolSignature::from([n; 64])
+        }
+
+        fn h(n: u8) -> H256 {
+            H256::repeat_byte(n)
+        }
+
+        fn hex(n: u8) -> String {
+            format!("0x{:x}", h(n))
+        }
+
+        /// A parser-shaped wallet tx stored under id `0x{hash_byte}..`; `signing` is the old id
+        /// it is an alias of (`None`: stored under its own signing hash, no alias).
+        fn wallet_tx(hash_byte: u8, signing: Option<u8>, sig_byte: u8) -> FinalizedTx {
+            let signer = Pubkey::new_unique();
+            let tx = Transaction {
+                hash: h(hash_byte),
+                nonce: U256::from(7),
+                from: derive_synthetic_sender(&signer),
+                to: Some(Address::from([0xab; 20])),
+                gas: U256::from(1_500_000),
+                transaction_type: Some(U64::from(2)),
+                max_fee_per_gas: Some(U256::zero()),
+                max_priority_fee_per_gas: Some(U256::zero()),
+                access_list: Some(Default::default()),
+                chain_id: Some(U256::from(1001)),
+                ..Default::default()
+            };
+            FinalizedTx {
+                tx,
+                tx_result: dummy_tx_result(SLOT),
+                sol_txs: vec![(SLOT, sig(sig_byte))],
+                legs: vec![SolLeg {
+                    slot: SLOT,
+                    tx_idx: sig_byte as u32,
+                    instr_idx: 0,
+                    signature: sig(sig_byte),
+                }],
+                origination: Origination::SolanaUnsigned,
+                solana_signer: Some(signer),
+                signing_hash: signing.map(h),
+            }
+        }
+
+        async fn register(storage: &TransactionStorage, txs: Vec<FinalizedTx>) {
+            let parse_result = BlockParseResult {
+                slot_number: SLOT,
+                solana_blockhash: H256::zero(),
+                parent_solana_blockhash: H256::zero(),
+                timestamp: Some(0),
+                transactions: txs,
+                eth_blocks: vec![],
+                slot_aligned: false,
+            };
+            let mut map = BTreeMap::new();
+            map.insert(SLOT, parse_result);
+            storage.register_parse_results(&map).await.expect("register_parse_results");
+        }
+
+        fn alias_rows(pool: &PgPool) -> Vec<(String, String)> {
+            #[derive(diesel::QueryableByName)]
+            struct Row {
+                #[diesel(sql_type = VarChar)]
+                signing_hash: String,
+                #[diesel(sql_type = VarChar)]
+                tx_hash: String,
+            }
+            let rows: Vec<Row> = diesel::sql_query(
+                "SELECT signing_hash, tx_hash FROM evm_tx_v1_alias ORDER BY signing_hash, tx_hash",
+            )
+            .load(&mut pool.get().unwrap())
+            .expect("read alias rows");
+            rows.into_iter().map(|r| (r.signing_hash, r.tx_hash)).collect()
+        }
+
+        /// Give every tx of the slot a receipt, as if its block were produced.
+        fn give_receipts(pool: &PgPool) {
+            let receipt_params = ReceiptParams {
+                blockhash: H256::from_low_u64_be(0xB10C),
+                block_number: U64::from(77),
+                tx_index: 0,
+                block_gas_used: U256::zero(),
+                first_log_index: U256::zero(),
+            };
+            diesel::sql_query("UPDATE evm_tx_result SET receipt_params = $1 WHERE slot_number = $2;")
+                .bind::<Jsonb, _>(serde_json::to_value(&receipt_params).unwrap())
+                .bind::<BigInt, _>(SLOT as i64)
+                .execute(&mut pool.get().unwrap())
+                .expect("update receipt_params");
+        }
+
+        fn insert_alias(pool: &PgPool, signing: u8, tx: u8) {
+            diesel::sql_query("INSERT INTO evm_tx_v1_alias (signing_hash, tx_hash) VALUES ($1, $2);")
+                .bind::<VarChar, _>(hex(signing))
+                .bind::<VarChar, _>(hex(tx))
+                .execute(&mut pool.get().unwrap())
+                .expect("insert alias row");
+        }
+
+        /// Only txs stored under a sender-bound id get an alias row; none without.
+        #[tokio::test]
+        async fn alias_rows_are_written_only_for_txs_with_a_signing_hash() {
+            let Some(testdb) = TestDb::create() else {
+                eprintln!("SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)");
+                return;
+            };
+            let pool = testdb.pool();
+            seed_slot(&pool, SLOT as i64);
+            let storage = TransactionStorage::new(pool.clone());
+
+            register(&storage, vec![wallet_tx(0xA1, None, 1)]).await;
+            assert!(alias_rows(&pool).is_empty(), "no signing hash, no alias row");
+
+            register(
+                &storage,
+                vec![
+                    wallet_tx(0xB1, Some(0xC1), 2),
+                    wallet_tx(0xB2, Some(0xC2), 3),
+                    wallet_tx(0xB3, Some(0xC2), 4),
+                ],
+            )
+            .await;
+            assert_eq!(
+                alias_rows(&pool),
+                vec![(hex(0xC1), hex(0xB1)), (hex(0xC2), hex(0xB2)), (hex(0xC2), hex(0xB3))]
+            );
+
+            // Writing the slot again (a re-parse) keeps the rows as they are.
+            register(&storage, vec![wallet_tx(0xB1, Some(0xC1), 2)]).await;
+            assert_eq!(alias_rows(&pool).len(), 3);
+        }
+
+        /// Hit, miss with one match, miss with two, an alias whose tx has no result, and the
+        /// setting off: no lookup by the old id.
+        #[tokio::test]
+        async fn old_id_lookup_hit_one_two_and_off() {
+            let Some(testdb) = TestDb::create() else {
+                eprintln!("SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)");
+                return;
+            };
+            let pool = testdb.pool();
+            seed_slot(&pool, SLOT as i64);
+            let off = TransactionStorage::new(pool.clone());
+            let on = TransactionStorage::new(pool.clone()).with_solana_v1_old_id_lookup(true);
+
+            // 0xA1 is stored under its own id; 0xB1 is the only tx of old id 0xC1; 0xB2 and 0xB3
+            // share old id 0xC2.
+            register(
+                &off,
+                vec![
+                    wallet_tx(0xA1, None, 1),
+                    wallet_tx(0xB1, Some(0xC1), 2),
+                    wallet_tx(0xB2, Some(0xC2), 3),
+                    wallet_tx(0xB3, Some(0xC2), 4),
+                ],
+            )
+            .await;
+            give_receipts(&pool);
+            // An alias that points at a tx with no result (a fork left it), and an alias of an id
+            // that is itself stored: the primary key wins, the alias is not consulted.
+            insert_alias(&pool, 0xC3, 0xB4);
+            insert_alias(&pool, 0xA1, 0xB1);
+
+            // Primary-key hit: the tx stored under that id, with the setting on or off.
+            for storage in [&on, &off] {
+                let receipt = storage.get_transaction_receipt(&h(0xA1)).await.unwrap().expect("hit");
+                assert_eq!(receipt.transaction_hash, h(0xA1));
+                let tx = storage.get_transaction(&h(0xA1)).await.unwrap().expect("hit");
+                assert_eq!(tx.hash, h(0xA1));
+                assert_eq!(storage.get_sol_sigs_for_evm_tx(&h(0xA1)).await.unwrap(), vec![sig(1).to_string()]);
+            }
+
+            // Miss, one match: answered as that tx, by its stored (new) id.
+            let receipt = on.get_transaction_receipt(&h(0xC1)).await.unwrap().expect("one match");
+            assert_eq!(receipt.transaction_hash, h(0xB1));
+            assert_eq!(receipt.block_number, Some(U64::from(77)));
+            let tx = on.get_transaction(&h(0xC1)).await.unwrap().expect("one match");
+            assert_eq!(tx.hash, h(0xB1));
+            let stored = on.get_transaction(&h(0xB1)).await.unwrap().expect("by its own id");
+            assert_eq!(tx.from, stored.from, "the sender is the wallet's synthetic address");
+            assert_eq!(on.get_sol_sigs_for_evm_tx(&h(0xC1)).await.unwrap(), vec![sig(2).to_string()]);
+
+            // Miss, two matches: nothing, whichever read.
+            assert!(on.get_transaction_receipt(&h(0xC2)).await.unwrap().is_none());
+            assert!(on.get_transaction(&h(0xC2)).await.unwrap().is_none());
+            assert!(on.get_sol_sigs_for_evm_tx(&h(0xC2)).await.unwrap().is_empty());
+            // An alias to a tx without a result, and an id nobody has: nothing.
+            assert!(on.get_transaction(&h(0xC3)).await.unwrap().is_none());
+            assert!(on.get_transaction_receipt(&h(0xEE)).await.unwrap().is_none());
+            assert!(on.get_sol_sigs_for_evm_tx(&h(0xEE)).await.unwrap().is_empty());
+
+            // Off: the old id finds nothing, as before the setting.
+            assert!(off.get_transaction_receipt(&h(0xC1)).await.unwrap().is_none());
+            assert!(off.get_transaction(&h(0xC1)).await.unwrap().is_none());
+            assert!(off.get_sol_sigs_for_evm_tx(&h(0xC1)).await.unwrap().is_empty());
+
+            // Off touches neither alias function (it asks the SQL it always asked): with both
+            // dropped, off still answers, on fails.
+            {
+                let mut conn = pool.get().unwrap();
+                diesel::sql_query("DROP FUNCTION get_transaction_v1_alias(VARCHAR(66))")
+                    .execute(&mut conn)
+                    .unwrap();
+                diesel::sql_query("DROP FUNCTION get_sol_sigs_v1_alias(VARCHAR(66))")
+                    .execute(&mut conn)
+                    .unwrap();
+            }
+            assert!(off.get_transaction_receipt(&h(0xA1)).await.unwrap().is_some());
+            assert_eq!(off.get_sol_sigs_for_evm_tx(&h(0xA1)).await.unwrap().len(), 1);
+            assert!(on.get_transaction(&h(0xA1)).await.is_err());
+            assert!(on.get_sol_sigs_for_evm_tx(&h(0xA1)).await.is_err());
+        }
+
+        /// One old id with TWO alias rows, only one of whose txs has a result: the old id
+        /// answers as that one. Without the result filter the two rows count as two txs and the
+        /// lookup answers nothing, so this fails if the filter is removed.
+        #[tokio::test]
+        async fn old_id_with_two_alias_rows_resolves_to_the_one_with_a_result() {
+            let Some(testdb) = TestDb::create() else {
+                eprintln!("SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)");
+                return;
+            };
+            let pool = testdb.pool();
+            seed_slot(&pool, SLOT as i64);
+            let on = TransactionStorage::new(pool.clone()).with_solana_v1_old_id_lookup(true);
+
+            // Old id 0xC1 has two alias rows: 0xB1 and 0xB2 (two wallets, same body).
+            register(&on, vec![wallet_tx(0xB1, Some(0xC1), 1), wallet_tx(0xB2, Some(0xC1), 2)]).await;
+            give_receipts(&pool);
+            assert_eq!(alias_rows(&pool), vec![(hex(0xC1), hex(0xB1)), (hex(0xC1), hex(0xB2))]);
+
+            // Both have a result: two txs, the old id is ambiguous, nothing is answered.
+            assert!(on.get_transaction_receipt(&h(0xC1)).await.unwrap().is_none());
+            assert!(on.get_transaction(&h(0xC1)).await.unwrap().is_none());
+            assert!(on.get_sol_sigs_for_evm_tx(&h(0xC1)).await.unwrap().is_empty());
+
+            // 0xB2 loses its result (a fork or a cleanup removed it); its alias row stays.
+            diesel::sql_query("DELETE FROM evm_tx_result WHERE tx_hash = $1;")
+                .bind::<VarChar, _>(hex(0xB2))
+                .execute(&mut pool.get().unwrap())
+                .expect("delete result");
+            assert_eq!(alias_rows(&pool).len(), 2, "both alias rows are still there");
+
+            // Now exactly one of the two has a result: the old id answers as 0xB1.
+            let receipt = on.get_transaction_receipt(&h(0xC1)).await.unwrap().expect("one with a result");
+            assert_eq!(receipt.transaction_hash, h(0xB1));
+            let tx = on.get_transaction(&h(0xC1)).await.unwrap().expect("one with a result");
+            assert_eq!(tx.hash, h(0xB1));
+            assert_eq!(on.get_sol_sigs_for_evm_tx(&h(0xC1)).await.unwrap(), vec![sig(1).to_string()]);
+        }
     }
 }
 
@@ -3136,6 +5292,72 @@ mod runtime_starvation_tests {
             "with_conn starved the runtime: the no-DB task ticked only {with_conn_ticks} \
              times in ~{SLEEP_SECS}s (expected >= {TICK_FLOOR}); blocking storage work is \
              still running on the async workers"
+        );
+    }
+
+    /// `pg_reads_off_workers` on: with EVERY pooled connection held, concurrent reads on
+    /// a converted method of each storage (`latest_block` on `EthereumBlockStorage`,
+    /// `get_transaction_receipt` on its `TransactionStorage`) all wait on the blocking
+    /// pool and the runtime keeps ticking; a storage that missed the setting would park
+    /// the workers. Off: today's inline path. Both arms in one test so it discriminates, as
+    /// above. Needs the migrated schema, so it uses the `TestDb` of the round-trip tests.
+    #[test]
+    fn pg_reads_off_workers_keeps_the_runtime_alive_while_every_connection_is_held() {
+        let Some(testdb) = super::test::TestDb::create() else {
+            eprintln!("SKIP pg_reads_off_workers starvation test: HERCULES_TEST_DATABASE_URL unset");
+            return;
+        };
+        let pool = testdb.pool();
+
+        let ticks_with_reads = |off_workers: bool| {
+            ticks_during(&pool, move |pool| async move {
+                use crate::indexer::EthereumBlockStorage as _;
+                let storage = Arc::new(
+                    crate::indexer::pg_storage::EthereumBlockStorage::new(Arc::new(pool.clone()))
+                        .with_pg_reads_off_workers(off_workers),
+                );
+                // Hold every connection, then give them back after SLEEP_SECS.
+                let held: Vec<_> = (0..pool.max_size())
+                    .map(|_| pool.get().expect("hold conn"))
+                    .collect();
+                let releaser = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(SLEEP_SECS as u64));
+                    drop(held);
+                });
+                let mut handles = Vec::new();
+                // N tasks per storage, so an inline read on EITHER one parks every worker
+                // while the connections are held.
+                for _ in 0..N {
+                    let s = storage.clone();
+                    handles.push(tokio::spawn(async move {
+                        s.latest_block().await.expect("latest_block");
+                    }));
+                    let s = storage.clone();
+                    handles.push(tokio::spawn(async move {
+                        s.get_transaction_receipt(&ethers::types::H256::zero())
+                            .await
+                            .expect("get_transaction_receipt");
+                    }));
+                }
+                for h in handles {
+                    h.await.expect("join");
+                }
+                releaser.join().expect("releaser");
+            })
+        };
+        let inline_ticks = ticks_with_reads(false);
+        let off_worker_ticks = ticks_with_reads(true);
+
+        assert!(
+            inline_ticks < TICK_FLOOR,
+            "with pg_reads_off_workers off the reads were expected to STARVE the runtime \
+             (today's behaviour), but the no-DB task still ticked {inline_ticks} times \
+             (floor {TICK_FLOOR}) — this test no longer reproduces the outage it guards"
+        );
+        assert!(
+            off_worker_ticks >= TICK_FLOOR,
+            "with pg_reads_off_workers on the runtime was starved: the no-DB task ticked \
+             only {off_worker_ticks} times in ~{SLEEP_SECS}s (expected >= {TICK_FLOOR})"
         );
     }
 }

@@ -41,6 +41,14 @@ pub struct PackLimits {
     /// single-EVM-tx flow composes >62 accounts), but the gate ships with
     /// the composer rather than waiting for a live overflow.
     pub max_accounts: usize,
+    /// Bounded retries (fixed 50, 100, 200 ms backoff) of a TRANSIENT RPC
+    /// failure — HTTP 502/503/504 or a connection reset/refused — on the
+    /// overlay's base account reads during pack emulation. Timeouts and
+    /// 429 are NOT retried. Clamped to at most 3 (`MAX_ACCOUNT_READ_RETRIES`),
+    /// so one read waits at most ~350 ms extra whatever is configured. 0 = off
+    /// = no retry, exactly today's behaviour. Pack path only — no other read
+    /// path consults this.
+    pub account_read_retries: u32,
 }
 
 impl PackLimits {
@@ -53,6 +61,7 @@ impl PackLimits {
             max_bytes: solana_message::v1::MAX_TRANSACTION_SIZE,
             max_cu: 1_400_000,
             max_accounts: 60,
+            account_read_retries: 0,
         }
     }
 }
@@ -213,6 +222,73 @@ where
     BuiltPack { ixs, take, stop: StopReason::AllConsumed, cu: cu_acc }
 }
 
+/// Fixed user-facing message for a panic contained on the pack path.
+/// The raw panic text can carry the upstream RPC URL, so it is
+/// neither returned nor logged (only a fixed category line is logged).
+pub const PACK_PANIC_USER_MSG: &str = "pack emulation failed (upstream error); retry";
+
+/// Await `fut`, containing a panic raised while polling it. Used by
+/// `send_pack` around its non-pack `send_transaction` legs, whose synchronous
+/// `emulator::emulate` can hit the same program-crate storage `expect` and
+/// would otherwise unwind the calling tokio worker. A panic is answered with the
+/// fixed-message `Err` and a fixed-category log line (no payload text).
+pub async fn contain_panic<F, T>(fut: F) -> ProgramResult<T>
+where
+    F: std::future::Future<Output = ProgramResult<T>>,
+{
+    use futures::FutureExt;
+    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+        Ok(res) => res,
+        Err(_payload) => {
+            // Fixed category only: nothing derived from the panic payload is
+            // logged or returned (it can carry the upstream RPC URL + key).
+            tracing::error!(
+                "send leg panicked (upstream account read or emulator error); \
+                 answered with a retryable error"
+            );
+            Err(crate::error::RomeEvmError::Custom(PACK_PANIC_USER_MSG.to_string()))
+        }
+    }
+}
+
+/// Run [`build_pack`] on the blocking pool, mirroring `run_blocking` in
+/// `emulator_backend/inproc.rs`. Emulation drives the audited program crate,
+/// whose storage handler `expect`s on a failed account read (e.g. an RPC 503)
+/// and would otherwise unwind the calling tokio worker — killing the proxy's
+/// packer task for good. On the blocking pool a panic surfaces as a
+/// `JoinError`, returned here as `Err(`[`PACK_PANIC_USER_MSG`]`)` so the caller
+/// fails the group instead of unwinding. The panic payload is never logged or
+/// returned (it can carry the upstream RPC URL + API key); only a fixed
+/// category line is logged.
+#[cfg(feature = "emulator-inproc")]
+pub async fn build_pack_blocking<E, M>(
+    emulator: E,
+    overlay: OverlayStore,
+    txs: Vec<Vec<u8>>,
+    measure: M,
+    limits: PackLimits,
+) -> Result<BuiltPack, String>
+where
+    E: OverlayEmulator + Send + 'static,
+    M: Fn(&[Instruction]) -> usize + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || build_pack(&emulator, &overlay, &txs, measure, &limits))
+        .await
+        .map_err(|e| {
+            if e.is_panic() {
+                tracing::error!(
+                    "pack emulation panicked (upstream account read or emulator error); \
+                     group answered with retryable error"
+                );
+            } else {
+                tracing::error!(
+                    "pack emulation task did not complete; group answered with retryable error"
+                );
+            }
+            PACK_PANIC_USER_MSG.to_string()
+        })
+}
+
 /// Production [`OverlayEmulator`]: drives the real emulator + Mollusk per tx,
 /// threading post-state into the overlay. Build once per pack with the chain's
 /// program account + ELF (e.g. via [`crate::util::load_upgradeable_program`]).
@@ -276,6 +352,7 @@ mod tests {
             max_bytes: 4096,
             max_cu: 1_400_000,
             max_accounts: 60,
+            account_read_retries: 0,
         }
     }
 
@@ -457,7 +534,7 @@ mod tests {
     fn build_pack_all_fit() {
         let p = run(
             vec![Some((100, 100_000)), Some((100, 100_000)), Some((100, 100_000))],
-            PackLimits { max_count: 4, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60 },
+            PackLimits { max_count: 4, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60, account_read_retries: 0 },
         );
         assert_eq!(p.take, 3);
         assert_eq!(p.ixs.len(), 3);
@@ -474,7 +551,7 @@ mod tests {
                 Some((1200, 1_000)),
                 Some((1200, 1_000)),
             ],
-            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60 },
+            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60, account_read_retries: 0 },
         );
         // 1200, 2400, 3600 fit; 4800 > 4096 (v1) → the fourth tx is excluded.
         assert_eq!(p.take, 3);
@@ -487,7 +564,7 @@ mod tests {
     fn build_pack_stops_on_cu() {
         let p = run(
             vec![Some((50, 600_000)), Some((50, 600_000)), Some((50, 600_000))],
-            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60 },
+            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60, account_read_retries: 0 },
         );
         // 600k, 1.2M fit; 1.8M > 1.4M → third excluded.
         assert_eq!(p.take, 2);
@@ -499,7 +576,7 @@ mod tests {
     fn build_pack_stops_on_count() {
         let p = run(
             vec![Some((10, 1)); 5],
-            PackLimits { max_count: 3, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60 },
+            PackLimits { max_count: 3, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60, account_read_retries: 0 },
         );
         assert_eq!(p.take, 3);
         assert_eq!(p.ixs.len(), 3);
@@ -511,7 +588,7 @@ mod tests {
     fn build_pack_poison_excludes_and_stops() {
         let p = run(
             vec![Some((100, 1_000)), Some((100, 1_000)), None, Some((100, 1_000))],
-            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60 },
+            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60, account_read_retries: 0 },
         );
         assert_eq!(p.take, 2, "prefix ends before the poison tx");
         assert_eq!(p.ixs.len(), 2);
@@ -523,7 +600,7 @@ mod tests {
     fn build_pack_poison_at_head_takes_nothing() {
         let p = run(
             vec![None, Some((100, 1_000))],
-            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60 },
+            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60, account_read_retries: 0 },
         );
         assert_eq!(p.take, 0);
         assert!(p.ixs.is_empty());
@@ -539,7 +616,7 @@ mod tests {
     fn build_pack_reports_summed_cu_of_accepted_prefix() {
         let p = run(
             vec![Some((10, 100_000)), Some((10, 200_000)), Some((10, 300_000))],
-            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60 },
+            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60, account_read_retries: 0 },
         );
         assert_eq!(p.take, 3);
         assert_eq!(
@@ -555,7 +632,7 @@ mod tests {
     fn build_pack_cu_excludes_poisoned_tail() {
         let p = run(
             vec![Some((10, 100_000)), Some((10, 200_000)), None, Some((10, 300_000))],
-            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60 },
+            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60, account_read_retries: 0 },
         );
         assert_eq!(p.take, 2);
         assert_eq!(
@@ -570,7 +647,7 @@ mod tests {
     fn build_pack_cu_excludes_over_limit_tail() {
         let p = run(
             vec![Some((10, 600_000)), Some((10, 600_000)), Some((10, 600_000))],
-            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60 },
+            PackLimits { max_count: 8, max_bytes: 4096, max_cu: 1_400_000, max_accounts: 60, account_read_retries: 0 },
         );
         // 600k, 1.2M fit; 1.8M > 1.4M -> third excluded.
         assert_eq!(p.take, 2);
@@ -623,7 +700,7 @@ mod tests {
         // running union; a generous byte/CU budget isolates the account
         // check. 2 txs -> union 52 (fits, <=60); a 3rd would push to 78 (>60)
         // — the planner must stop BEFORE taking it.
-        let limits = PackLimits { max_count: 8, max_bytes: 100_000, max_cu: 1_400_000, max_accounts: 60 };
+        let limits = PackLimits { max_count: 8, max_bytes: 100_000, max_cu: 1_400_000, max_accounts: 60, account_read_retries: 0 };
         let p = run_with_accounts(vec![25, 25, 25], limits);
         assert_eq!(p.take, 2, "3rd tx's union (78) exceeds max_accounts (60)");
         assert_eq!(p.stop, StopReason::LimitExceeded);
@@ -634,5 +711,113 @@ mod tests {
         let p_ok = run_with_accounts(vec![19, 19, 19], limits);
         assert_eq!(p_ok.take, 3, "union staying within 60 must take every tx");
         assert_eq!(p_ok.stop, StopReason::AllConsumed);
+    }
+
+    // --- A panic in pack emulation must not unwind into the caller ---
+
+    /// Panics on the first emulation, like the program crate's storage
+    /// handler `expect` on a failed RPC read.
+    #[cfg(feature = "emulator-inproc")]
+    struct PanickingEmulator(String);
+    #[cfg(feature = "emulator-inproc")]
+    impl OverlayEmulator for PanickingEmulator {
+        fn emulate_next(&self, _overlay: &OverlayStore, _rlp: &[u8]) -> ProgramResult<EmulatedTx> {
+            panic!("{}", self.0);
+        }
+    }
+
+    /// `Sync` variant of [`MockEmulator`] (the `Cell` one is not `Send`).
+    #[cfg(feature = "emulator-inproc")]
+    struct OkEmulator;
+    #[cfg(feature = "emulator-inproc")]
+    impl OverlayEmulator for OkEmulator {
+        fn emulate_next(&self, _overlay: &OverlayStore, _rlp: &[u8]) -> ProgramResult<EmulatedTx> {
+            Ok(EmulatedTx {
+                ix: Instruction {
+                    program_id: Pubkey::new_unique(),
+                    accounts: vec![],
+                    data: vec![0u8; 10],
+                },
+                cu: 1_000,
+            })
+        }
+    }
+
+    #[cfg(feature = "emulator-inproc")]
+    #[tokio::test]
+    async fn pack_emulation_panic_becomes_err_not_unwind() {
+        let overlay = OverlayStore::new(Arc::new(NullStore));
+        let txs: Vec<Vec<u8>> = vec![Vec::new(); 3];
+        let err = build_pack_blocking(
+            PanickingEmulator(format!(
+                "error to get nonce: {} HTTP status server error (503)",
+                api_key_url("https", "node1", "SECRET")
+            )),
+            overlay,
+            txs,
+            measure,
+            PackLimits::solana(),
+        )
+        .await
+        .expect_err("a panic inside pack emulation must come back as Err");
+        assert_eq!(err, PACK_PANIC_USER_MSG);
+        assert!(
+            !err.contains("503") && !err.contains("SECRET") && !err.contains("node1"),
+            "no panic payload text may be returned: {err}"
+        );
+    }
+
+    #[cfg(feature = "emulator-inproc")]
+    #[tokio::test]
+    async fn pack_blocking_returns_plan_when_no_panic() {
+        let overlay = OverlayStore::new(Arc::new(NullStore));
+        let txs: Vec<Vec<u8>> = vec![Vec::new(); 3];
+        let plan = build_pack_blocking(OkEmulator, overlay, txs, measure, PackLimits::solana())
+            .await
+            .expect("no panic");
+        assert_eq!(plan.take, 3);
+        assert_eq!(plan.stop, StopReason::AllConsumed);
+    }
+
+    // --- Panics on send_pack's send_transaction legs are contained ---
+
+    /// A URL that carries the key in its query, built at run time.
+    fn api_key_url(scheme: &str, host: &str, key: &str) -> String {
+        format!("{scheme}://{host}/?api-key={key}")
+    }
+
+    #[tokio::test]
+    async fn contain_panic_turns_a_panicking_leg_into_fixed_err() {
+        let res: ProgramResult<u8> = contain_panic(async {
+            if std::hint::black_box(true) {
+                panic!("error to get nonce: {} 503", api_key_url("https", "node1", "SECRET"));
+            }
+            Ok(1u8)
+        })
+        .await;
+        match res {
+            Err(crate::error::RomeEvmError::Custom(m)) => {
+                assert_eq!(m, PACK_PANIC_USER_MSG);
+                assert!(!m.contains("SECRET"), "panic text must not reach the caller");
+            }
+            other => panic!("expected the fixed Err, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn contain_panic_passes_ok_and_err_through() {
+        let ok: ProgramResult<u8> = contain_panic(async { Ok(7u8) }).await;
+        assert_eq!(ok.unwrap(), 7);
+        let err: ProgramResult<u8> =
+            contain_panic(async { Err(crate::error::RomeEvmError::Custom("plain".into())) }).await;
+        assert!(matches!(err, Err(crate::error::RomeEvmError::Custom(m)) if m == "plain"));
+    }
+
+    #[tokio::test]
+    async fn contain_panic_keeps_the_worker_alive() {
+        // Single-thread runtime: an uncontained panic here would abort the test.
+        let _: ProgramResult<()> = contain_panic(async { panic!("boom") }).await;
+        let after: ProgramResult<u8> = contain_panic(async { Ok(2u8) }).await;
+        assert_eq!(after.unwrap(), 2);
     }
 }

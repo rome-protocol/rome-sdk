@@ -44,10 +44,8 @@ mod tests {
     use super::*;
 
     // The standard SENT-tx policy: 10%, capped at 10,000 CU. Pad component
-    // isolated as `apply(m) - m` (review follow-up: the previous
-    // standalone `bounded_pad()` helper duplicated this exact formula and was
-    // production-unused — deleted in favor of asserting `apply()` directly,
-    // no drift between a tested helper and the real `CuPad::apply` path).
+    // isolated as `apply(m) - m`: asserting `apply()` directly leaves no drift
+    // between a tested helper and the real `CuPad::apply` path.
     #[test]
     fn bounded_pad_is_ten_percent_capped_at_10k() {
         let pad = CuPad::Bounded { pct: 10, cap: 10_000 };

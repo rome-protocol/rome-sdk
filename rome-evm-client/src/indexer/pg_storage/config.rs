@@ -71,6 +71,16 @@ impl PgPoolConfig {
         }
     }
 
+    /// Smaller pool for tests that each build their own database: r2d2 opens every
+    /// connection of a pool up front, so three parallel tests at the default 32 (four with
+    /// the one that holds two databases) leave a stock `max_connections=100` server with
+    /// no room, and the pool inits wait out their 60 s timeout.
+    #[cfg(test)]
+    pub fn with_max_connections(mut self, n: u32) -> Self {
+        self.max_connections = Some(n);
+        self
+    }
+
     /// Same, with an explicit statement timeout, so the bound itself is testable
     /// without waiting out the production default.
     #[cfg(test)]

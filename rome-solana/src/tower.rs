@@ -261,8 +261,9 @@ impl SolanaTower {
 
             if let Some(tracker) = tracker.as_mut() {
                 if let Err(e) = tracker.advance(&tx).await {
-                    tracker.count_err(e.to_string());
-                    tracing::warn!("tracker error: {}", e)
+                    let msg = crate::redact::redact_urls_in(&e.to_string());
+                    tracker.count_err(msg.clone());
+                    tracing::warn!("tracker error: {}", msg)
                 }
             }
 
@@ -272,8 +273,11 @@ impl SolanaTower {
                         .send_and_confirm(&tx, &payer, &ver)
                         .await
                         .map_err(|e| {
-                            tracing::warn!("Failed to send and confirm single tx: {}", e);
-                            e
+                            tracing::warn!(
+                                "Failed to send and confirm single tx: {}",
+                                crate::redact::redact_urls_in(&e.to_string())
+                            );
+                            crate::redact::sanitize_client_error(e)
                         })?;
 
                     tracing::info!("Single tx sig: {:?}", sig);
@@ -286,8 +290,11 @@ impl SolanaTower {
                         .send_and_confirm_with_signers(&tx, &payer, signers, &ver)
                         .await
                         .map_err(|e| {
-                            tracing::warn!("Failed to send and confirm single tx: {}", e);
-                            e
+                            tracing::warn!(
+                                "Failed to send and confirm single tx: {}",
+                                crate::redact::redact_urls_in(&e.to_string())
+                            );
+                            crate::redact::sanitize_client_error(e)
                         })?;
 
                     tracing::info!("Single tx sig: {:?}", sig);
@@ -299,8 +306,11 @@ impl SolanaTower {
                         .send_and_confirm_parallel(&batch, &payer, &ver)
                         .await
                         .map_err(|e| {
-                            tracing::warn!("Failed to send and confirm txs in parallel: {}", e);
-                            e
+                            tracing::warn!(
+                                "Failed to send and confirm txs in parallel: {}",
+                                crate::redact::redact_urls_in(&e.to_string())
+                            );
+                            crate::redact::sanitize_client_error(e)
                         })?;
 
                     tracing::info!("Parallel sigs: {:#?}", batch_sigs);
@@ -330,7 +340,10 @@ impl SolanaTower {
                             .collect::<Vec<_>>();
 
                         for e in &errs {
-                            tracing::info!("Failed to send iterative tx: {:?}", e);
+                            tracing::info!(
+                                "Failed to send iterative tx: {}",
+                                crate::redact::redact_urls_in(&format!("{e:?}"))
+                            );
                         }
 
                         let error = if errs.is_empty() {
@@ -338,7 +351,7 @@ impl SolanaTower {
                             tracing::info!(mes);
                             mes.to_string()
                         } else {
-                            format!("{}", errs.last().unwrap())
+                            crate::redact::redact_urls_in(&errs.last().unwrap().to_string())
                         };
                         return Err(anyhow::anyhow!("Failed to send iterative tx: {}", error));
                     }

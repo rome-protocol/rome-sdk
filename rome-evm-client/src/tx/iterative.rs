@@ -6,7 +6,7 @@ use {
     crate::{
         emulation_api::EmulationApi,
         error::{ProgramResult, RomeEvmError},
-        util::heap_usage,
+        util::{heap_usage, measure_log_collector},
         AccountStorage, Emulation, Resource, RomeEVMClient,
     },
     async_trait::async_trait,
@@ -14,6 +14,7 @@ use {
     mollusk::Mollusk,
     rome_evm::{
         accounts::Iterations, pda::Pda, StateHolder, GAS_ESTIMATE_HOLDER, GAS_ESTIMATE_SESSION,
+        MAX_SESSION_ITERATIONS,
     },
     rome_solana::{
         batch::{AdvanceTx, IxExecStepBatch, OwnedAtomicIxBatch, TxVersion},
@@ -24,7 +25,6 @@ use {
         account::Account, account_info::IntoAccountInfo, instruction::Instruction, pubkey::Pubkey,
         signature::Keypair,
     },
-    solana_svm_log_collector::LogCollector,
     std::{collections::HashMap, sync::Arc, time::Instant},
 };
 
@@ -61,10 +61,11 @@ pub const EXTRA_CU_ITERATIVE_CALL: u32 = 100_000;
 // Defect 2: a grow-loop pass is only accepted if its measured Mollusk peak
 // leaves at least this much headroom under the hard 256 KiB frame — refusing a
 // plan whose peak sits within Mollusk-vs-chain drift distance of the ceiling.
-// 32 KiB (12.5% of the frame) is deliberate headroom over the observed 0-byte
-// drift; the full frame is requested regardless (see `compose_with_cu_override`),
-// so this margin's only job is to reject drift-risky plans, which fall back to
-// the prior smaller-limit pass (existing terminal-status semantics).
+// 2 KiB (accept line 260,096 B of the 262,144 B frame) covers the observed 0-byte
+// drift and accepts the measured 231,662 B peak (`heap_acceptance_margin_boundaries`);
+// the full frame is requested regardless (see `compose_with_cu_override`), so this
+// margin's only job is to reject drift-risky plans, which fall back to the prior
+// smaller-limit pass (existing terminal-status semantics).
 pub const HEAP_ACCEPT_MARGIN: u32 = 2 * 1024;
 pub const OPCODE_START: u64 = 1500; // grow-loop starting per-leg opcode limit
 pub const OPCODE_INCREMENT: u64 = 1500; // opcodes added to the per-leg limit each grow pass
@@ -85,20 +86,24 @@ pub const OPCODE_LIMIT_MAX: u64 = 64 * OPCODE_START; // 96_000
 // bounds a malformed/mispredicted request at 3 Mollusk passes rather than
 // the old search's up-to-twelve doublings.
 pub const MAX_PROBES: u64 = 3;
-// safety ceiling on the per-leg leg count while the grow loop adds legs to
-// absorb heap-driven splits. The companion program change makes the on-chain VM
-// serialize a leg early once its heap high-water crosses the budget, so a
-// heap-split tx needs MORE legs than the opcode-only emulator count predicts
-// (`grow_legs_until_terminal`). Real product txs settle well under 30 legs (a
-// heap-split DS-token transfer converges at 18); 128 is >4x that bar —
-// comfortably above any legitimate tx yet a hard finite bound on a pathological
-// one. Growth is geometric (doubling), so reaching the cap from a ~2-leg start
-// costs ~6 estimate passes and total Mollusk work O(MAX_LEGS). A cap hit retries
-// at the next bounded opcode budget; exhausting that second dimension is a real
-// error, never silent truncation.
-// Distinct from the old fail-closed MAX_LEGS=1000 (since removed) — this
-// is a tighter ceiling sized to the heap-split reality.
-pub const MAX_LEGS: u64 = 128;
+// Safety ceiling on the per-leg leg count while the grow loop adds legs to
+// absorb heap-driven splits. The program ends a leg only at the opcode limit,
+// never on heap (rome-evm `vm_iterative.rs`): a leg that needs more heap than the
+// frame comes back HeapExceeded and goes to the opcode-limit search, so a
+// heap-split tx can need MORE legs than the opcode-only emulator count predicts
+// (`grow_legs_until_terminal`). Most product txs settle well under 30 legs (a
+// heap-split token transfer converges at 18), but a deep call through several
+// contracts (for example a multisig, then a timelock, then a factory) can
+// legitimately need ~120-135 legs, and ~153 with one more outer contract (151
+// from the emulator + ADD_ITERATIONS=2), so the
+// cap is 160, which is also the program's session iteration cap
+// (`MAX_SESSION_ITERATIONS`, guard test below). It is a hard finite
+// bound on a pathological tx. Growth is
+// geometric (doubling), so reaching the cap from a ~2-leg start costs ~7 estimate
+// passes and total Mollusk work O(MAX_LEGS). A cap hit retries at the next bounded opcode
+// budget; exhausting that second dimension is a real error, never silent truncation, and it
+// names itself (`cap_overrun_text`).
+pub const MAX_LEGS: u64 = 160;
 // Leg-consolidation trigger for a SUCCESSFUL fast-path plan (measured regression:
 // a removeLiquidity tx that historically settled in <=7 legs was landing 31-53,
 // heap/CU nowhere near either ceiling -- see `fast_plan_disposition`). At or
@@ -106,7 +111,7 @@ pub const MAX_LEGS: u64 = 128;
 // probes a re-optimize pass costs are not worth it for a plan that was already
 // close to the historical baseline. Deliberately pinned to that observed
 // baseline rather than derived, so tightening/loosening it is a one-line,
-// operator-reviewable change -- not a rediscovery of the regression evidence.
+// reviewable change -- not a rediscovery of the regression evidence.
 pub const LEG_CONSOLIDATION_FLOOR: u64 = 7;
 // Headroom fraction (of the hard heap frame / CU ceiling) below which a
 // successful plan is judged to have real room to try a larger opcode limit.
@@ -115,8 +120,7 @@ pub const LEG_CONSOLIDATION_FLOOR: u64 = 7;
 // so the fix actually fires on the evidence that motivated it; a plan idling
 // near the ceiling (>75%) is judged to have nowhere safe left to grow into and
 // is accepted as-is rather than chasing a probe that likely re-hits
-// HeapExceeded/CuExceeded. This is a judgment call, not a derived bound --
-// see the PR description for the operator to gate/tune it.
+// HeapExceeded/CuExceeded. This is a judgment call, not a derived bound.
 const HEADROOM_NUMERATOR: u64 = 3;
 const HEADROOM_DENOMINATOR: u64 = 4;
 pub const PREFIX: &str = "iterative";
@@ -142,6 +146,9 @@ pub struct IterativeTx {
     external_payer: Option<Pubkey>,
     external_holder: Option<u64>,
     pub ixs: Option<Vec<OwnedAtomicIxBatch>>,
+    /// The planned legs before the priority is stamped, kept so `reprice` can recompose
+    /// them at another price without planning again.
+    unpriced_legs: Option<Vec<Instruction>>,
     step: Steps,
     pub hash: TxHash,
     session: u64,
@@ -153,6 +160,11 @@ pub struct IterativeTx {
     upgradeable_elf: HashMap<Pubkey, Account>,
     ed25519_ix: Option<Instruction>,
     pub cu_price: Option<u64>,
+    /// `iterative_consolidate_high_heap`: also consolidate a successful plan whose heap
+    /// peak sits above the headroom line (off by default).
+    consolidate_high_heap: bool,
+    /// `measure_unlimited_log`: the CU/heap measurement keeps the whole program log (off by default).
+    measure_unlimited_log: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -174,6 +186,21 @@ struct MolluskInfo {
     status: Status,
 }
 
+// Mollusk's verdict for a session the emulator reports complete. A plan that took more
+// legs than the program's session cap (`MAX_SESSION_ITERATIONS`) does not run to
+// completion on chain, so it is a cap overrun, never a plan to send. With
+// `MAX_LEGS <= MAX_SESSION_ITERATIONS` no capped plan can reach it, so this is defence
+// in depth; its `>` boundary is one leg conservative.
+fn confirmed_status(success: bool, legs: u64) -> Status {
+    if success && legs > MAX_SESSION_ITERATIONS {
+        Status::InProgress
+    } else if success {
+        Status::Success
+    } else {
+        Status::Failed
+    }
+}
+
 // A terminal status is only safe to submit without erroring if a prior grow-loop pass already
 // landed a working cu/heap estimate (the tx already emulated to completion once; this pass was
 // just an attempt to shrink the leg count further). With nothing estimated yet, there is no
@@ -184,6 +211,80 @@ fn require_estimated(err: &str, cu: Option<u32>, heap: Option<u32>) -> ProgramRe
         return Err(RomeEvmError::Custom(err.to_string()));
     }
     Ok(())
+}
+
+// The one text for a plan that outgrew `MAX_LEGS`. `legs` is the predicted
+// leg count, or the best known lower bound (`MAX_LEGS + 1`: the cap was reached
+// and the tx was still InProgress).
+fn cap_overrun_text(legs: u64) -> String {
+    format!("iterative tx needs ~{legs} legs, above MAX_LEGS ({MAX_LEGS})")
+}
+
+fn cap_overrun_error(legs: u64) -> RomeEvmError {
+    let text = cap_overrun_text(legs);
+    tracing::warn!("{}", text);
+    RomeEvmError::Custom(text)
+}
+
+// Did a plan of `planned_legs` legs run the whole built set (`InProgress`)
+// at the `MAX_LEGS` cap? Only then is the cap the cause; a revert, program error or
+// resource verdict on a plan below the cap is the transaction's own verdict.
+fn plan_hit_cap(status: &Status, planned_legs: u64) -> bool {
+    matches!(status, Status::InProgress) && planned_legs >= MAX_LEGS
+}
+
+// A transport / RPC failure: the node or the network failed, the transaction did
+// not. It keeps its own error whatever the recovery was doing.
+fn is_transport_error(error: &RomeEvmError) -> bool {
+    matches!(
+        error,
+        RomeEvmError::RpcClientError(_)
+            | RomeEvmError::RomeProgramError(rome_evm::error::RomeProgramError::RpcClientError(_))
+            | RomeEvmError::EthersProviderError(_)
+    )
+}
+
+// Settle the adaptive-recovery search result. `fast_hit_cap` says the
+// fast-path plan already ran InProgress at the cap (`plan_hit_cap`), so the cap
+// is the root cause of what the recovery search then reports as a RESOURCE or
+// PROGRAM fault: `HeapExceeded`, `CuExceeded`, a program error in the retry
+// (`MolluskError`, or an estimate `Err` that is not a transport error) is a side
+// effect of retrying past the cap and is replaced by the named cap overrun (the
+// replaced one is logged). A recovery that ends InProgress (the grow loop only
+// returns InProgress at the cap) is a cap overrun too. Decided on the typed
+// status / error here, BEFORE `evaluate_status` turns a status into text: a
+// genuine `Failed` (the transaction's own revert) and a transport / RPC error
+// keep their own verdict and error, and a plan that never hit the cap keeps its
+// own verdict and error untouched.
+fn settle_recovery<T>(
+    fast_hit_cap: bool,
+    predicted_legs: u64,
+    result: ProgramResult<(u64, MolluskInfo, T)>,
+) -> ProgramResult<(u64, MolluskInfo, T)> {
+    let legs_needed = predicted_legs.max(MAX_LEGS + 1);
+    match result {
+        Ok((limit, info, rest)) => {
+            let overrun = matches!(info.status, Status::InProgress)
+                || (fast_hit_cap
+                    && matches!(
+                        info.status,
+                        Status::HeapExceeded | Status::CuExceeded | Status::MolluskError
+                    ));
+            if overrun {
+                tracing::warn!(status = ?info.status, legs = info.iters, limit, legs_needed,
+                    "iterative recovery after a MAX_LEGS cap hit did not succeed; reporting the cap overrun");
+                Err(cap_overrun_error(legs_needed))
+            } else {
+                Ok((limit, info, rest))
+            }
+        }
+        Err(error) if fast_hit_cap && !is_transport_error(&error) => {
+            tracing::warn!(error = %error, legs_needed,
+                "iterative recovery after a MAX_LEGS cap hit failed; reporting the cap overrun");
+            Err(cap_overrun_error(legs_needed))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 // Ok(true) => Status::Success, keep growing the per-leg opcode limit.
@@ -199,7 +300,7 @@ fn evaluate_status(status: &Status, cu: Option<u32>, heap: Option<u32>) -> Progr
         // opcode budget before InProgress reaches here. Arriving here means no
         // candidate converged, with no working plan to fall back to.
         Status::InProgress => {
-            require_estimated("Iterative tx did not converge within MAX_LEGS", cu, heap)?;
+            require_estimated(&cap_overrun_text(MAX_LEGS + 1), cu, heap)?;
             Ok(false)
         }
         Status::CuExceeded => {
@@ -248,9 +349,15 @@ fn fast_plan_disposition(
     executed_legs: u64,
     measured_heap: u32,
     measured_cu: u32,
+    consolidate_high_heap: bool,
 ) -> FastPlanDisposition {
     if matches!(status, Status::Success) {
-        if successful_plan_is_underfilled(executed_legs, measured_heap, measured_cu) {
+        if successful_plan_is_underfilled(
+            executed_legs,
+            measured_heap,
+            measured_cu,
+            consolidate_high_heap,
+        ) {
             FastPlanDisposition::Optimize
         } else {
             FastPlanDisposition::Accepted
@@ -264,14 +371,24 @@ fn fast_plan_disposition(
 
 // THE fix: a fast-path plan that SUCCEEDS at the minimum opcode limit is only
 // left as-is when it is either already small (nothing to consolidate) or has
-// nowhere safe to grow (heap or CU already near its ceiling). Otherwise it is
+// nowhere safe to grow (heap or CU already near its ceiling). With
+// `consolidate_high_heap` on, a heap peak above the headroom line no longer counts
+// as "nowhere safe": the growth search probes a larger limit and itself rejects any
+// pass above the heap acceptance line (`heap_within_acceptance`) or the CU ceiling,
+// and `ixs` adopts only a plan with fewer legs. Otherwise it is
 // under-filled -- accepting it unconditionally is the root cause of the
 // measured regression (>7 legs -> 31-53 legs while heap/CU sat far under
 // budget) -- so route it back through the same growth search that already
 // consolidates on adaptive recovery.
-fn successful_plan_is_underfilled(executed_legs: u64, measured_heap: u32, measured_cu: u32) -> bool {
+fn successful_plan_is_underfilled(
+    executed_legs: u64,
+    measured_heap: u32,
+    measured_cu: u32,
+    consolidate_high_heap: bool,
+) -> bool {
     executed_legs > LEG_CONSOLIDATION_FLOOR
-        && has_headroom(measured_heap as u64, MAX_HEAP_FRAME_BYTES as u64)
+        && (consolidate_high_heap
+            || has_headroom(measured_heap as u64, MAX_HEAP_FRAME_BYTES as u64))
         && has_headroom(measured_cu as u64, MAX_COMPUTE_UNIT_LIMIT as u64)
 }
 
@@ -437,9 +554,7 @@ where
     if let Some(last) = last.filter(|(_, _, info)| !matches!(info.status, Status::InProgress)) {
         return Ok(last);
     }
-    Err(RomeEvmError::Custom(format!(
-        "Iterative tx did not converge within {MAX_LEGS} legs across bounded opcode probes"
-    )))
+    Err(cap_overrun_error(MAX_LEGS + 1))
 }
 
 impl IterativeTx {
@@ -464,6 +579,7 @@ impl IterativeTx {
             external_payer: None,
             external_holder: None,
             ixs: None,
+            unpriced_legs: None,
             step: Steps::Execute,
             hash,
             session: rand::random(),
@@ -475,6 +591,8 @@ impl IterativeTx {
             ed25519_ix,
             limit: None,
             cu_price,
+            consolidate_high_heap: false,
+            measure_unlimited_log: false,
         })
     }
     /// Build an inline iterative plan that an external Solana wallet signs.
@@ -501,6 +619,7 @@ impl IterativeTx {
             external_payer: Some(payer),
             external_holder: Some(holder),
             ixs: None,
+            unpriced_legs: None,
             step: Steps::Complete,
             hash,
             session: rand::random(),
@@ -512,6 +631,8 @@ impl IterativeTx {
             upgradeable_elf,
             ed25519_ix: Some(ed25519_ix),
             cu_price: None,
+            consolidate_high_heap: false,
+            measure_unlimited_log: false,
         })
     }
     pub fn new_call(
@@ -540,6 +661,7 @@ impl IterativeTx {
             external_payer: None,
             external_holder: None,
             ixs: None,
+            unpriced_legs: None,
             step: Steps::Complete,
             hash,
             session: GAS_ESTIMATE_SESSION,
@@ -551,7 +673,21 @@ impl IterativeTx {
             ed25519_ix: None,
             limit: None,
             cu_price,
+            consolidate_high_heap: false,
+            measure_unlimited_log: false,
         })
+    }
+    /// Also consolidate a successful plan whose heap peak is above the headroom line
+    /// (`iterative_consolidate_high_heap`; off by default).
+    pub fn with_consolidate_high_heap(mut self, on: bool) -> Self {
+        self.consolidate_high_heap = on;
+        self
+    }
+    /// Measure CU and heap with a log collector that has no byte limit
+    /// (`measure_unlimited_log`; off by default).
+    pub fn with_measure_unlimited_log(mut self, on: bool) -> Self {
+        self.measure_unlimited_log = on;
+        self
     }
     fn tx_data(&self, unique: u64, limit: u64) -> Vec<u8> {
         match &self.request {
@@ -640,7 +776,7 @@ impl IterativeTx {
         let mut info = MolluskInfo::default();
 
         for ix in ixs.iter() {
-            let logger = LogCollector::new_ref();
+            let logger = measure_log_collector(self.measure_unlimited_log);
             // Current-block clock (`None`): the iterative grow loop handles a
             // CU-exceeded leg by SPLITTING (growing leg count) within compose,
             // so it needs no next-block re-sizing. The atomic recompose-on-exceed
@@ -684,11 +820,7 @@ impl IterativeTx {
             )?;
 
             if let Some(res) = confirm {
-                if res {
-                    info.status = Status::Success;
-                } else {
-                    info.status = Status::Failed;
-                }
+                info.status = confirmed_status(res, info.iters);
                 break;
             }
         }
@@ -809,11 +941,13 @@ impl IterativeTx {
         let fast_started = Instant::now();
         let (fast_info, fast_ixs) = self.estimate_cu_fast_path(limit, predicted_legs)?;
         let fast_elapsed_ms = fast_started.elapsed().as_millis();
+        let fast_hit_cap = plan_hit_cap(&fast_info.status, predicted_legs);
         let disposition = fast_plan_disposition(
             &fast_info.status,
             fast_info.iters,
             fast_info.heap,
             fast_info.cu,
+            self.consolidate_high_heap,
         );
         tracing::info!(
             target: "estimate_timing",
@@ -897,7 +1031,11 @@ impl IterativeTx {
                 // there's nothing measured to reuse; the search starts fresh at
                 // OPCODE_START.
                 let recovery_started = Instant::now();
-                let result = self.estimate_cu_grow_legs(None);
+                let result = settle_recovery(
+                    fast_hit_cap,
+                    predicted_legs,
+                    self.estimate_cu_grow_legs(None),
+                );
                 match &result {
                     Ok((settled_limit, recovered, _)) => tracing::info!(
                         target: "estimate_timing",
@@ -925,6 +1063,7 @@ impl IterativeTx {
         self.cu = Some(info.cu);
         self.heap = Some(info.heap);
         self.limit = Some(limit);
+        self.unpriced_legs = Some(ixs.clone());
         self.ixs = Some(self.compose_with_cu(ixs)?);
 
         tracing::debug!(target: "heap530", settled_limit = ?self.limit,
@@ -944,6 +1083,15 @@ impl IterativeTx {
             tracing::warn!("Heap and CU are not estimated");
         }
 
+        Ok(())
+    }
+    /// Recompose the already planned legs at `cu_price` (µlamports per CU): same legs and
+    /// CU, only the stamped priority and the v1 `priority_fee` (lamports) change. No re-plan.
+    pub fn reprice(&mut self, cu_price: Option<u64>) -> ProgramResult<()> {
+        self.cu_price = cu_price;
+        if let Some(legs) = self.unpriced_legs.clone() {
+            self.ixs = Some(self.compose_with_cu(legs)?);
+        }
         Ok(())
     }
     /// Composes this tx's own DoTxIterative legs (inline shape — fee block
@@ -1102,7 +1250,7 @@ impl AdvanceTx<'_> for IterativeTx {
 mod extra_cu_heap_arm_tests {
     use super::*;
 
-    // Request::Tx arm — SENT_CU_PAD, bounded 10% capped at 10K.
+    // Request::Tx arm — SENT_CU_PAD, bounded 10% capped at 50K.
     #[test]
     fn tx_arm_pad_is_bounded() {
         assert_eq!(SENT_CU_PAD.apply(83_241), 91_566);
@@ -1211,19 +1359,19 @@ mod emulation_gate_tests {
         // consolidate) stays Accepted. The Optimize trigger itself is pinned
         // separately in `leg_consolidation_tests` below.
         assert_eq!(
-            fast_plan_disposition(&Status::Success, LEG_CONSOLIDATION_FLOOR, 0, 0),
+            fast_plan_disposition(&Status::Success, LEG_CONSOLIDATION_FLOOR, 0, 0, false),
             FastPlanDisposition::Accepted
         );
         for status in [Status::InProgress, Status::CuExceeded, Status::HeapExceeded] {
             assert_eq!(
-                fast_plan_disposition(&status, 50, 0, 0),
+                fast_plan_disposition(&status, 50, 0, 0, false),
                 FastPlanDisposition::AdaptiveRecovery,
                 "{status:?} must be measured again with a different plan"
             );
         }
         for status in [Status::MolluskError, Status::Failed] {
             assert_eq!(
-                fast_plan_disposition(&status, 50, 0, 0),
+                fast_plan_disposition(&status, 50, 0, 0, false),
                 FastPlanDisposition::TerminalVerdict,
                 "{status:?} is a transaction verdict, not an optimization input"
             );
@@ -1244,7 +1392,7 @@ mod emulation_gate_tests {
     // as-is (nothing to consolidate / nowhere safe to grow).
     #[test]
     fn success_with_many_legs_and_headroom_routes_to_optimize() {
-        let disposition = fast_plan_disposition(&Status::Success, 31, 137_216, 400_000);
+        let disposition = fast_plan_disposition(&Status::Success, 31, 137_216, 400_000, false);
         assert_eq!(
             disposition,
             FastPlanDisposition::Optimize,
@@ -1258,7 +1406,7 @@ mod emulation_gate_tests {
         // Historically-normal case: settles at or under the consolidation floor.
         // Nothing to consolidate -- accept without spending extra Mollusk probes.
         let disposition =
-            fast_plan_disposition(&Status::Success, LEG_CONSOLIDATION_FLOOR, 50_000, 200_000);
+            fast_plan_disposition(&Status::Success, LEG_CONSOLIDATION_FLOOR, 50_000, 200_000, false);
         assert_eq!(disposition, FastPlanDisposition::Accepted);
     }
 
@@ -1267,7 +1415,7 @@ mod emulation_gate_tests {
         // Many legs, but the measured heap sits right up against the acceptance
         // margin -- there is no safe room left to try a bigger opcode limit into.
         let near_ceiling = MAX_HEAP_FRAME_BYTES - HEAP_ACCEPT_MARGIN;
-        let disposition = fast_plan_disposition(&Status::Success, 40, near_ceiling, 300_000);
+        let disposition = fast_plan_disposition(&Status::Success, 40, near_ceiling, 300_000, false);
         assert_eq!(
             disposition,
             FastPlanDisposition::Accepted,
@@ -1279,7 +1427,7 @@ mod emulation_gate_tests {
     fn success_near_cu_ceiling_is_accepted_despite_many_legs() {
         // Same shape, but CU (not heap) is the one near its ceiling.
         let near_ceiling = MAX_COMPUTE_UNIT_LIMIT - MAX_COMPUTE_UNIT_LIMIT / 20; // 95%
-        let disposition = fast_plan_disposition(&Status::Success, 40, 50_000, near_ceiling);
+        let disposition = fast_plan_disposition(&Status::Success, 40, 50_000, near_ceiling, false);
         assert_eq!(
             disposition,
             FastPlanDisposition::Accepted,
@@ -1420,7 +1568,7 @@ mod grow_loop_leg_count_characterization {
 // through the public `v1_config()` of the resulting batch. `StubRpc` proves the
 // compose path touches no RPC — any method firing is a loud test failure.
 #[cfg(test)]
-mod heap_frame_request_tests {
+pub(in crate::tx) mod heap_frame_request_tests {
     use super::*;
     use solana_client::{
         client_error::Result as ClientResult,
@@ -1436,7 +1584,7 @@ mod heap_frame_request_tests {
         EncodedConfirmedTransactionWithStatusMeta, TransactionStatus, UiConfirmedBlock,
     };
 
-    struct StubRpc;
+    pub(in crate::tx) struct StubRpc;
 
     #[async_trait]
     impl SolanaRpcClient for StubRpc {
@@ -1548,6 +1696,58 @@ mod heap_frame_request_tests {
         .unwrap()
     }
 
+    // `reprice` recomposes the planned legs: same leg count, each leg's flat v1 priority
+    // (lamports) follows the new price (µlamports per CU), and no RPC is touched.
+    #[test]
+    fn reprice_recomposes_the_planned_legs_without_planning_again() {
+        use crate::resources::ResourceItem;
+        use rome_solana::batch::priority_lamports;
+
+        const CU: u32 = 100_000;
+        let resource = Resource {
+            item: ResourceItem { payer_keypair: Arc::new(Keypair::new()), holder: 0, fee_recipient: None },
+            collector: Arc::new(std::sync::Mutex::new(Vec::<ResourceItem>::new())),
+        };
+        let mut tx = IterativeTx::new(
+            Pubkey::new_unique(),
+            1002,
+            Arc::new(StubRpc),
+            Arc::new(resource),
+            b"signed-rlp".to_vec(),
+            TxHash::zero(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            Some(1),
+        )
+        .unwrap();
+        tx.cu = Some(CU);
+        let legs: Vec<Instruction> = (0..3)
+            .map(|unique| Instruction { program_id: tx.program_id, accounts: vec![], data: tx.tx_data(unique, 10) })
+            .collect();
+        tx.unpriced_legs = Some(legs.clone());
+        tx.ixs = Some(tx.compose_with_cu(legs).unwrap());
+        let first = tx.ixs.as_ref().unwrap()[0].v1_config().unwrap().priority_fee;
+        assert_eq!(first, Some(priority_lamports(CU, 1).unwrap()));
+
+        tx.reprice(Some(50_000)).unwrap();
+        let repriced = tx.ixs.as_ref().unwrap();
+        assert_eq!(repriced.len(), 3, "same legs");
+        for leg in repriced {
+            assert_eq!(leg.v1_config().unwrap().priority_fee, Some(priority_lamports(CU, 50_000).unwrap()));
+        }
+    }
+
+    // The consolidation switch is OFF on every constructor and turns ON only through
+    // `with_consolidate_high_heap`.
+    #[test]
+    fn consolidate_high_heap_defaults_off_and_the_setter_turns_it_on() {
+        let tx = build_tx();
+        assert!(!tx.consolidate_high_heap);
+        assert!(tx.with_consolidate_high_heap(true).consolidate_high_heap);
+        assert!(!build_tx().with_consolidate_high_heap(false).consolidate_high_heap);
+    }
+
     // Inline (DoTxIterative) lane — the composed leg's requested heap must be the
     // full frame, NOT the measured `self.heap` (200_000 here).
     #[test]
@@ -1594,7 +1794,7 @@ mod heap_frame_request_tests {
             MAX_HEAP_FRAME_BYTES - HEAP_ACCEPT_MARGIN + 1
         )); // boundary reject
         assert!(!heap_within_acceptance(MAX_HEAP_FRAME_BYTES)); // old zero-margin accept — now rejected
-                                                                // The measured peak leg of the proxied DS-token transfer on chain 1002
+                                                                // The measured peak leg of a proxied token transfer
                                                                 // is 231,662 B (harvested from the proxy `Heap N` trace). It fits the
                                                                 // 262,144 frame with 30,482 B to spare and MUST be accepted — a margin
                                                                 // that rejects it blocks a plan that would land. RED under a 32 KiB
@@ -1603,10 +1803,10 @@ mod heap_frame_request_tests {
     }
 }
 
-// leg-count convergence under heap-driven splits. The on-chain VM
-// serializes a leg early once its heap high-water crosses the budget, so a
-// heap-split tx needs MORE legs than the off-chain opcode-only emulator count
-// (`cnt + ADD_ITERATIONS`) predicts; a pass that runs out of pre-built legs
+// Leg-count convergence under heap-driven splits. The program ends a leg
+// only at the opcode limit, never on heap, so a plan whose leg runs out of heap
+// comes back HeapExceeded and a tx can need MORE legs than the off-chain
+// opcode-only emulator count (`cnt + ADD_ITERATIONS`) predicts; a pass that runs out of pre-built legs
 // returns `Status::InProgress`, which — with nothing estimated yet — used to
 // hard-fail as "Not enough iterations". `grow_legs_until_terminal` drives the
 // fix: grow the leg count on InProgress and re-estimate until the tx completes
@@ -1988,7 +2188,7 @@ mod leg_grow_convergence_tests {
         )
         .expect_err("an InProgress-only result never converged on a usable plan");
 
-        assert!(err.to_string().contains("did not converge"));
+        assert!(err.to_string().contains("above MAX_LEGS"));
         // `grow_legs_until_terminal` grows the LEG count internally while
         // pinned to this one opcode-limit candidate (expected -- that's the
         // leg-growth policy under test elsewhere); what must NOT happen is a
@@ -2051,6 +2251,539 @@ mod leg_grow_convergence_tests {
         assert!(
             res.is_err(),
             "an estimate error must propagate out of the grow loop"
+        );
+    }
+}
+
+// `iterative_consolidate_high_heap`: the one switch that lets a Success plan above
+// the heap headroom line still be consolidated. OFF is today's predicate, pinned
+// against a verbatim copy; ON drops only the heap-headroom condition, and the
+// opcode-limit search keeps every safety probe (heap acceptance, CU ceiling).
+#[cfg(test)]
+mod high_heap_consolidation_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn statuses() -> Vec<Status> {
+        vec![
+            Status::HeapExceeded,
+            Status::CuExceeded,
+            Status::MolluskError,
+            Status::InProgress,
+            Status::Success,
+            Status::Failed,
+        ]
+    }
+
+    // Verbatim copy of the predicate as it was before the switch existed.
+    fn today_disposition(
+        status: &Status,
+        executed_legs: u64,
+        measured_heap: u32,
+        measured_cu: u32,
+    ) -> FastPlanDisposition {
+        if matches!(status, Status::Success) {
+            if executed_legs > LEG_CONSOLIDATION_FLOOR
+                && has_headroom(measured_heap as u64, MAX_HEAP_FRAME_BYTES as u64)
+                && has_headroom(measured_cu as u64, MAX_COMPUTE_UNIT_LIMIT as u64)
+            {
+                FastPlanDisposition::Optimize
+            } else {
+                FastPlanDisposition::Accepted
+            }
+        } else if needs_adaptive_replan(status) {
+            FastPlanDisposition::AdaptiveRecovery
+        } else {
+            FastPlanDisposition::TerminalVerdict
+        }
+    }
+
+    #[test]
+    fn off_equals_todays_predicate_over_the_whole_grid() {
+        let mut cells = 0;
+        for status in statuses() {
+            for legs in [0u64, 7, 8, 90, 128] {
+                for heap in [0u32, 196_608, 196_609, 231_662, 260_096] {
+                    for cu in [0u32, 1_050_000, 1_050_001, 1_400_000] {
+                        assert_eq!(
+                            fast_plan_disposition(&status, legs, heap, cu, false),
+                            today_disposition(&status, legs, heap, cu),
+                            "{status:?} legs={legs} heap={heap} cu={cu}"
+                        );
+                        cells += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cells, 6 * 5 * 5 * 4);
+    }
+
+    #[test]
+    fn on_consolidates_a_success_above_the_heap_headroom_line() {
+        for heap in [196_609u32, 231_662, 260_096] {
+            assert_eq!(
+                fast_plan_disposition(&Status::Success, 90, heap, 500_000, false),
+                FastPlanDisposition::Accepted,
+                "OFF accepts heap {heap}"
+            );
+            assert_eq!(
+                fast_plan_disposition(&Status::Success, 90, heap, 500_000, true),
+                FastPlanDisposition::Optimize,
+                "ON consolidates heap {heap}"
+            );
+        }
+    }
+
+    #[test]
+    fn on_still_accepts_few_legs_and_cu_above_the_headroom_line() {
+        // 7 legs: nothing to consolidate.
+        assert_eq!(
+            fast_plan_disposition(&Status::Success, 7, 231_662, 500_000, true),
+            FastPlanDisposition::Accepted
+        );
+        // CU above the headroom line: nowhere safe to grow.
+        assert_eq!(
+            fast_plan_disposition(&Status::Success, 90, 231_662, 1_050_001, true),
+            FastPlanDisposition::Accepted
+        );
+    }
+
+    #[test]
+    fn on_does_not_change_any_other_status() {
+        for status in statuses().into_iter().filter(|s| !matches!(s, Status::Success)) {
+            for legs in [0u64, 8, 90, 128] {
+                for heap in [0u32, 231_662, 260_096] {
+                    assert_eq!(
+                        fast_plan_disposition(&status, legs, heap, 500_000, true),
+                        fast_plan_disposition(&status, legs, heap, 500_000, false),
+                        "{status:?} legs={legs} heap={heap}"
+                    );
+                }
+            }
+        }
+    }
+
+    const SEED_LEGS: u64 = 90;
+    const SEED_HEAP: u32 = 231_662;
+    const TOTAL_OPCODES: u64 = 135_000;
+
+    fn seed() -> (u64, MolluskInfo) {
+        (
+            OPCODE_START,
+            MolluskInfo {
+                status: Status::Success,
+                iters: SEED_LEGS,
+                heap: SEED_HEAP,
+                cu: 500_000,
+                ..Default::default()
+            },
+        )
+    }
+
+    // Heap and CU rise with the opcode limit. The answer follows the real probe's
+    // rules: HeapExceeded when the heap is not within acceptance, CuExceeded above
+    // the CU ceiling, Success otherwise.
+    fn rising_oracle(limit: u64, _legs: u64) -> ProgramResult<MolluskInfo> {
+        let heap = SEED_HEAP + ((limit - OPCODE_START) * 2) as u32;
+        let cu = (limit * 92 + 100_000).min(u32::MAX as u64) as u32;
+        let iters = TOTAL_OPCODES.div_ceil(limit) + ADD_ITERATIONS;
+        let status = if !heap_within_acceptance(heap) {
+            Status::HeapExceeded
+        } else if cu > MAX_COMPUTE_UNIT_LIMIT {
+            Status::CuExceeded
+        } else {
+            Status::Success
+        };
+        Ok(MolluskInfo { status, iters, heap, cu, ..Default::default() })
+    }
+
+    #[test]
+    fn on_search_lands_fewer_legs_inside_both_ceilings_in_three_probes() {
+        let probes = RefCell::new(Vec::new());
+        let (limit, legs, info) = predict_and_probe_opcode_limit(
+            TOTAL_OPCODES,
+            ADD_ITERATIONS,
+            MAX_PROBES,
+            Some(seed()),
+            |limit, legs| {
+                probes.borrow_mut().push(limit);
+                rising_oracle(limit, legs)
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(info.status, Status::Success));
+        assert!(legs < SEED_LEGS, "legs {legs} must be fewer than {SEED_LEGS}");
+        assert!(info.heap <= MAX_HEAP_FRAME_BYTES - HEAP_ACCEPT_MARGIN, "heap {}", info.heap);
+        assert!(info.cu <= MAX_COMPUTE_UNIT_LIMIT, "cu {}", info.cu);
+        assert!(limit > OPCODE_START);
+        let probes = probes.borrow();
+        assert!(probes.len() <= MAX_PROBES as usize, "probes {probes:?}");
+        assert!(!probes.contains(&OPCODE_START), "the seed's limit was probed: {probes:?}");
+    }
+
+    #[test]
+    fn a_search_that_always_overflows_keeps_the_fast_plan() {
+        let probes = RefCell::new(Vec::new());
+        let (limit, legs, _) = predict_and_probe_opcode_limit(
+            TOTAL_OPCODES,
+            ADD_ITERATIONS,
+            MAX_PROBES,
+            Some(seed()),
+            |limit, _| {
+                probes.borrow_mut().push(limit);
+                Ok(MolluskInfo { status: Status::CuExceeded, ..Default::default() })
+            },
+        )
+        .unwrap();
+
+        assert_eq!((limit, legs), (OPCODE_START, SEED_LEGS));
+        assert_eq!(probes.borrow().len(), MAX_PROBES as usize);
+    }
+}
+
+// Deep multi-contract calls need ~120-135 legs (~153 with one more outer contract), so the cap is 160, and a plan
+// that outgrows it names the cap instead of surfacing the heap fault the retry
+// past the cap produces. Pure policy against a stub oracle (no live Mollusk): the
+// oracle mirrors the `estimate_cu_grow_legs` closure -- InProgress below the cap,
+// the real Mollusk verdict only once the full `MAX_LEGS` vector is built.
+#[cfg(test)]
+mod cap_overrun_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const TOTAL_OPCODES: u64 = 24_000; // predict_target_limit == 6_000
+
+    fn cap_oracle(need: u64, at_cap: Status) -> impl FnMut(u64, u64) -> ProgramResult<MolluskInfo> {
+        move |_limit, legs| {
+            if legs < MAX_LEGS {
+                return Ok(MolluskInfo {
+                    iters: legs,
+                    status: Status::InProgress,
+                    ..Default::default()
+                });
+            }
+            if need <= MAX_LEGS {
+                Ok(MolluskInfo {
+                    iters: need,
+                    status: Status::Success,
+                    ..Default::default()
+                })
+            } else {
+                Ok(MolluskInfo {
+                    iters: legs,
+                    status: at_cap.clone(),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    fn plan(need: u64, at_cap: Status) -> ProgramResult<(u64, u64, MolluskInfo)> {
+        predict_and_probe_opcode_limit(
+            TOTAL_OPCODES,
+            ADD_ITERATIONS,
+            MAX_PROBES,
+            None,
+            cap_oracle(need, at_cap),
+        )
+    }
+
+    fn as_recovery(
+        result: ProgramResult<(u64, u64, MolluskInfo)>,
+    ) -> ProgramResult<(u64, MolluskInfo, ())> {
+        result.map(|(limit, _legs, info)| (limit, info, ()))
+    }
+
+    fn text(err: RomeEvmError) -> String {
+        err.to_string()
+    }
+
+    #[test]
+    fn cap_is_160() {
+        assert_eq!(MAX_LEGS, 160);
+    }
+
+    // The SDK cap must stay within the program's own session cap.
+    #[test]
+    fn cap_is_within_the_program_session_cap() {
+        assert!(MAX_LEGS <= MAX_SESSION_ITERATIONS);
+    }
+
+    #[test]
+    fn a_success_past_the_session_cap_is_a_cap_overrun() {
+        assert!(matches!(
+            confirmed_status(true, MAX_SESSION_ITERATIONS + 1),
+            Status::InProgress
+        ));
+        assert!(matches!(
+            confirmed_status(true, MAX_SESSION_ITERATIONS),
+            Status::Success
+        ));
+        assert!(matches!(confirmed_status(true, 135), Status::Success));
+        assert!(matches!(
+            confirmed_status(false, MAX_SESSION_ITERATIONS + 1),
+            Status::Failed
+        ));
+    }
+
+    #[test]
+    fn error_text_names_the_cap_and_the_leg_count() {
+        assert_eq!(
+            cap_overrun_text(300),
+            "iterative tx needs ~300 legs, above MAX_LEGS (160)"
+        );
+    }
+
+    // A ~153-leg plan (151 from the emulator + ADD_ITERATIONS=2) settles under
+    // the cap: Success, built legs >= 153 and <= MAX_LEGS.
+    #[test]
+    fn a_153_leg_plan_settles_under_the_cap() {
+        let (legs, info) = grow_legs_until_terminal(ADD_ITERATIONS, MAX_LEGS, |legs| {
+            let (status, iters) = if legs >= 153 {
+                (Status::Success, 153)
+            } else {
+                (Status::InProgress, legs)
+            };
+            Ok(MolluskInfo {
+                status,
+                iters,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+
+        assert!(matches!(info.status, Status::Success));
+        assert!((153..=MAX_LEGS).contains(&legs), "built {legs} legs");
+    }
+
+    // A ~140-leg plan settles under the cap: Success, built legs >= 140 and
+    // <= MAX_LEGS.
+    #[test]
+    fn a_140_leg_tx_settles_under_the_new_cap() {
+        let calls = RefCell::new(Vec::new());
+        let (legs, info) = grow_legs_until_terminal(ADD_ITERATIONS, MAX_LEGS, |legs| {
+            calls.borrow_mut().push(legs);
+            let (status, iters) = if legs >= 140 {
+                (Status::Success, 140)
+            } else {
+                (Status::InProgress, legs)
+            };
+            Ok(MolluskInfo {
+                status,
+                iters,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+
+        assert!(matches!(info.status, Status::Success));
+        assert!((140..=MAX_LEGS).contains(&legs), "built {legs} legs");
+        assert!(
+            calls.borrow().len() <= 9,
+            "growth stays geometric: {:?}",
+            calls.borrow()
+        );
+    }
+
+    // The same tx through the whole bounded search and the recovery settle: the
+    // fast plan (142 predicted legs, below the cap) ran InProgress, recovery finds
+    // the Success plan, nothing is reported as an overrun.
+    #[test]
+    fn a_140_leg_tx_recovers_to_success_without_a_cap_error() {
+        let (limit, legs, info) = plan(140, Status::MolluskError).unwrap();
+        assert!(matches!(info.status, Status::Success));
+        assert!((140..=MAX_LEGS).contains(&info.iters));
+        assert!(legs <= MAX_LEGS);
+
+        let predicted = 142;
+        assert!(!plan_hit_cap(&Status::InProgress, predicted));
+        let (_, info, ()) = settle_recovery(false, predicted, as_recovery(Ok((limit, legs, info))))
+            .expect("a Success plan below the cap is accepted");
+        assert!(matches!(info.status, Status::Success));
+    }
+
+    // A fast plan that hit the cap but whose recovery then Succeeds is a good plan.
+    #[test]
+    fn a_cap_hit_that_recovers_to_success_is_accepted() {
+        let info = MolluskInfo {
+            status: Status::Success,
+            iters: 120,
+            ..Default::default()
+        };
+        assert!(settle_recovery(true, 300, Ok((6_000, info, ()))).is_ok());
+    }
+
+    // A tx that needs more than 160 legs never converges: the named cap error.
+    #[test]
+    fn a_tx_above_the_cap_returns_the_named_cap_error() {
+        let err = plan(400, Status::InProgress).expect_err("never converges");
+        assert_eq!(text(err), cap_overrun_error(MAX_LEGS + 1).to_string());
+
+        // The same result through the settle step keeps the same named error.
+        let err = settle_recovery(true, 400, as_recovery(plan(400, Status::InProgress)))
+            .expect_err("above the cap");
+        let msg = text(err);
+        assert!(
+            msg.contains("iterative tx needs ~400 legs, above MAX_LEGS (160)"),
+            "{msg}"
+        );
+    }
+
+    // The failure path of the leg cap: the fast plan hit the cap, the recovery retries at a
+    // larger opcode limit and the bigger leg runs out of heap (a MolluskError or
+    // HeapExceeded verdict, or an outright estimate error). The client gets the cap
+    // overrun, not "Mollusk emulation failed (program error)".
+    #[test]
+    fn cap_hit_then_a_recovery_fault_reports_the_cap_not_mollusk() {
+        for at_cap in [Status::MolluskError, Status::HeapExceeded] {
+            let result = settle_recovery(true, 300, as_recovery(plan(400, at_cap)));
+            let msg = text(result.expect_err("cap overrun"));
+            assert!(msg.contains("above MAX_LEGS (160)"), "{msg}");
+            assert!(!msg.contains("Mollusk emulation failed"), "{msg}");
+        }
+
+        let faulted: ProgramResult<(u64, MolluskInfo, ())> = Err(RomeEvmError::Custom(
+            "Mollusk emulation failed (program error)".to_string(),
+        ));
+        let msg = text(settle_recovery(true, 300, faulted).expect_err("cap overrun"));
+        assert!(
+            msg.contains("iterative tx needs ~300 legs, above MAX_LEGS (160)"),
+            "{msg}"
+        );
+        assert!(!msg.contains("Mollusk emulation failed"), "{msg}");
+
+        // The fast path "at the cap" is exactly: InProgress with predicted >= MAX_LEGS.
+        assert!(plan_hit_cap(&Status::InProgress, MAX_LEGS));
+        assert!(plan_hit_cap(&Status::InProgress, 300));
+    }
+
+    // The decision is made on the typed status / error. After a cap hit a
+    // genuine `Failed` (the transaction's own verdict) and a transport / RPC error
+    // keep their own error; only the resource faults, a program error in the retry
+    // and InProgress become the named cap overrun.
+    #[test]
+    fn after_a_cap_hit_a_genuine_failed_keeps_its_own_error() {
+        let info = MolluskInfo {
+            status: Status::Failed,
+            iters: 3,
+            ..Default::default()
+        };
+        let (_, settled, ()) = settle_recovery(true, 300, Ok((1_500, info, ())))
+            .expect("a genuine Failed is not replaced by the cap overrun");
+        assert!(matches!(settled.status, Status::Failed));
+        // `ixs()` then reports it with its own text.
+        let msg = text(evaluate_status(&settled.status, None, None).unwrap_err());
+        assert!(msg.contains("Tx Failed"), "{msg}");
+        assert!(!msg.contains("MAX_LEGS"), "{msg}");
+    }
+
+    #[test]
+    fn after_a_cap_hit_every_resource_or_program_fault_names_the_cap() {
+        for status in [
+            Status::InProgress,
+            Status::HeapExceeded,
+            Status::CuExceeded,
+            Status::MolluskError,
+        ] {
+            let result = settle_recovery(true, 300, as_recovery(plan(400, status.clone())));
+            let msg = text(result.expect_err("cap overrun"));
+            assert!(msg.contains("above MAX_LEGS (160)"), "{status:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn after_a_cap_hit_a_transport_error_keeps_its_own_error() {
+        use solana_client::client_error::{ClientError, ClientErrorKind};
+        let rpc = || ClientError::from(ClientErrorKind::Custom("node unreachable".to_string()));
+
+        let direct: ProgramResult<(u64, MolluskInfo, ())> = Err(RomeEvmError::RpcClientError(rpc()));
+        match settle_recovery(true, 300, direct) {
+            Err(RomeEvmError::RpcClientError(_)) => {}
+            other => panic!("the RPC error must pass through, got {:?}", other.map(|_| ())),
+        }
+
+        let wrapped: ProgramResult<(u64, MolluskInfo, ())> = Err(RomeEvmError::RomeProgramError(
+            rome_evm::error::RomeProgramError::RpcClientError(rpc()),
+        ));
+        match settle_recovery(true, 300, wrapped) {
+            Err(RomeEvmError::RomeProgramError(_)) => {}
+            other => panic!("the wrapped RPC error must pass through, got {:?}", other.map(|_| ())),
+        }
+
+        // A program error in the retry is still the cap overrun (the existing case).
+        let program: ProgramResult<(u64, MolluskInfo, ())> =
+            Err(RomeEvmError::Custom("Mollusk emulation failed (program error)".to_string()));
+        let msg = text(settle_recovery(true, 300, program).expect_err("cap overrun"));
+        assert!(msg.contains("above MAX_LEGS (160)"), "{msg}");
+    }
+
+    // The lower bound is never below MAX_LEGS + 1, even if the prediction is lower.
+    #[test]
+    fn named_leg_count_is_at_least_one_above_the_cap() {
+        let faulted: ProgramResult<(u64, MolluskInfo, ())> =
+            Err(RomeEvmError::Custom("boom".to_string()));
+        let msg = text(settle_recovery(true, 135, faulted).expect_err("cap overrun"));
+        assert!(msg.contains("~161 legs, above MAX_LEGS (160)"), "{msg}");
+    }
+
+    // A revert / program error from a plan that never hit the cap keeps its own
+    // verdict and its own error: nothing is masked.
+    #[test]
+    fn a_verdict_below_the_cap_is_not_masked() {
+        // Not at the cap: any non-InProgress status, or InProgress below the cap.
+        assert!(!plan_hit_cap(&Status::MolluskError, MAX_LEGS));
+        assert!(!plan_hit_cap(&Status::Failed, MAX_LEGS));
+        assert!(!plan_hit_cap(&Status::InProgress, MAX_LEGS - 1));
+
+        for status in [
+            Status::Failed,
+            Status::MolluskError,
+            Status::CuExceeded,
+            Status::HeapExceeded,
+        ] {
+            let info = MolluskInfo {
+                status: status.clone(),
+                iters: 3,
+                ..Default::default()
+            };
+            let (limit, settled, ()) = settle_recovery(false, 40, Ok((1_500, info, ())))
+                .expect("a verdict below the cap passes through");
+            assert_eq!(limit, 1_500);
+            assert_eq!(
+                std::mem::discriminant(&settled.status),
+                std::mem::discriminant(&status)
+            );
+        }
+
+        // ... and `ixs()` then reports that verdict with its own text.
+        let msg = text(evaluate_status(&Status::MolluskError, None, None).unwrap_err());
+        assert!(
+            msg.contains("Mollusk emulation failed (program error)"),
+            "{msg}"
+        );
+        let msg = text(evaluate_status(&Status::Failed, None, None).unwrap_err());
+        assert!(msg.contains("Tx Failed"), "{msg}");
+
+        // An estimate error from a plan that never hit the cap is returned as-is.
+        let faulted: ProgramResult<(u64, MolluskInfo, ())> = Err(RomeEvmError::Custom(
+            "Mollusk emulation failed (program error)".to_string(),
+        ));
+        let msg = text(settle_recovery(false, 40, faulted).unwrap_err());
+        assert!(
+            msg.contains("Mollusk emulation failed (program error)"),
+            "{msg}"
+        );
+        assert!(!msg.contains("MAX_LEGS"), "{msg}");
+    }
+
+    // The InProgress arm of `evaluate_status` is the same named overrun.
+    #[test]
+    fn evaluate_status_in_progress_names_the_cap() {
+        let msg = text(evaluate_status(&Status::InProgress, None, None).unwrap_err());
+        assert!(
+            msg.contains("iterative tx needs ~161 legs, above MAX_LEGS (160)"),
+            "{msg}"
         );
     }
 }

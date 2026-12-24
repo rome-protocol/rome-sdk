@@ -10,9 +10,17 @@ use {
     solana_pubsub_client::nonblocking::pubsub_client::PubsubClient,
     solana_sdk::{pubkey::Pubkey, signature::Signature},
     solana_transaction_status::TransactionStatus,
-    std::{collections::HashMap, str::FromStr, sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Duration},
+    std::{
+        collections::HashMap,
+        str::FromStr,
+        sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc, Mutex,
+        },
+        time::Duration,
+    },
     tokio::{
-        sync::{mpsc, oneshot, Mutex},
+        sync::{mpsc, oneshot},
         time::Instant,
     },
 };
@@ -56,6 +64,13 @@ pub struct ConfirmConfig {
     pub ws_connections: usize,
     #[serde(default)]
     pub on_ws_fail: OnWsFail,
+    /// With `mode: ws` and `on_ws_fail: poll`: when every ws stream drops
+    /// while a signature is being waited on, also poll `getSignatureStatuses`
+    /// for it until the deadline, instead of riding the dead stream to the
+    /// timeout. The poll goes through the (failover) client. Default `false`
+    /// => a wait runs on the backend chosen at entry, as before.
+    #[serde(default)]
+    pub poll_on_ws_drop: bool,
     /// Hybrid: race ws + poll, first-wins. Takes precedence over `route`.
     #[serde(default)]
     pub race: bool,
@@ -134,6 +149,7 @@ impl Default for ConfirmConfig {
             ws_urls: Vec::new(),
             ws_connections: default_ws_connections(),
             on_ws_fail: OnWsFail::default(),
+            poll_on_ws_drop: false,
             race: false,
             route: ConfirmRoute::default(),
         }
@@ -166,22 +182,50 @@ pub trait Confirmer: Send + Sync {
 /// In-flight signature waiters shared between a backend's resolve path and its
 /// callers. Sole home of the invariant (never resolve before `confirmed`)
 /// and lane-release (a timed-out waiter is removed, never leaked).
+type WaiterMap = HashMap<Signature, (u64, oneshot::Sender<anyhow::Result<()>>)>;
+
 #[derive(Clone, Default)]
 struct WaiterRegistry {
-    waiters: Arc<Mutex<HashMap<Signature, oneshot::Sender<anyhow::Result<()>>>>>,
+    waiters: Arc<Mutex<WaiterMap>>,
+    next_id: Arc<AtomicU64>,
+}
+
+/// Removes its waiter when the wait ends for any reason, including the future
+/// being dropped (a `select!` loser, an aborted task): a cancelled wait leaks
+/// no entry. The id keeps it from removing a newer waiter for the same sig.
+struct WaiterGuard {
+    waiters: Arc<Mutex<WaiterMap>>,
+    sig: Signature,
+    id: u64,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let mut map = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&self.sig).is_some_and(|(id, _)| *id == self.id) {
+            map.remove(&self.sig);
+        }
+    }
 }
 
 impl WaiterRegistry {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WaiterMap> {
+        self.waiters.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     async fn await_confirmed(&self, sig: Signature, deadline: Instant) -> anyhow::Result<()> {
         let (tx, rx) = oneshot::channel();
-        self.waiters.lock().await.insert(sig, tx);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.lock().insert(sig, (id, tx));
+        let _guard = WaiterGuard {
+            waiters: self.waiters.clone(),
+            sig,
+            id,
+        };
         match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => Err(anyhow::anyhow!("confirm waiter dropped for {sig}")),
-            Err(_) => {
-                self.waiters.lock().await.remove(&sig);
-                Err(anyhow::anyhow!("confirm timeout for {sig}"))
-            }
+            Err(_) => Err(anyhow::anyhow!("confirm timeout for {sig}")),
         }
     }
 
@@ -191,13 +235,14 @@ impl WaiterRegistry {
             SigOutcome::Confirmed => Ok(()),
             SigOutcome::Failed(e) => Err(anyhow::anyhow!(e)),
         };
-        if let Some(tx) = self.waiters.lock().await.remove(sig) {
+        let waiter = self.lock().remove(sig);
+        if let Some((_, tx)) = waiter {
             let _ = tx.send(result);
         }
     }
 
     async fn pending_sigs(&self) -> Vec<Signature> {
-        self.waiters.lock().await.keys().copied().collect()
+        self.lock().keys().copied().collect()
     }
 }
 
@@ -314,7 +359,10 @@ pub fn build_confirmer(
                 let (ws, healths) = build_ws(urls);
                 match config.on_ws_fail {
                     // ws primary, batched poll as the fallback when every stream drops
-                    OnWsFail::Poll => Arc::new(WsWithPollFallback::new(poll(), ws, healths)),
+                    OnWsFail::Poll => Arc::new(
+                        WsWithPollFallback::new(poll(), ws, healths)
+                            .with_poll_on_ws_drop(config.poll_on_ws_drop),
+                    ),
                     OnWsFail::Error => ws,
                 }
             }
@@ -359,7 +407,7 @@ impl BatchedPollConfirmer {
                 let outcomes = match source.poll_statuses(&sigs).await {
                     Ok(o) => o,
                     Err(e) => {
-                        tracing::warn!("confirm poll failed: {e}");
+                        tracing::warn!("confirm poll failed: {}", crate::redact::redact_urls_in(&e.to_string()));
                         continue;
                     }
                 };
@@ -468,7 +516,11 @@ impl LogStreamSource for WsLogStreamSource {
                 Ok(c) => c,
                 Err(e) => {
                     self.healthy.store(false, Ordering::SeqCst);
-                    tracing::warn!("pubsub connect {}: {e}", self.ws_url);
+                    tracing::warn!(
+                        "pubsub connect {}: {}",
+                        crate::redact::redact_url(&self.ws_url),
+                        crate::redact::redact_urls_in(&e.to_string())
+                    );
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
@@ -498,7 +550,7 @@ impl LogStreamSource for WsLogStreamSource {
                 }
                 Err(e) => {
                     self.healthy.store(false, Ordering::SeqCst);
-                    tracing::warn!("logs_subscribe: {e}");
+                    tracing::warn!("logs_subscribe: {}", crate::redact::redact_urls_in(&e.to_string()));
                 }
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -553,12 +605,16 @@ impl Confirmer for HybridConfirmer {
     }
 }
 
+/// How often a ws wait checks whether every stream has dropped.
+const WS_DROP_WATCH: Duration = Duration::from_millis(100);
+
 /// `on_ws_fail = poll` backend: routes to ws while the shared `logsSubscribe`
 /// stream is healthy, falls back to batched poll while it isn't. Health is read
-/// once at entry and the chosen backend runs to completion — a confirm is never
-/// cancelled mid-flight (cancelling a `WaiterRegistry` wait would leak its
-/// entry), so a sig in flight at the instant ws drops rides to its deadline.
-/// Steady-state ws-healthy issues zero poll RPC calls.
+/// at entry, and by default the backend chosen then runs to completion. With
+/// `poll_on_ws_drop` a ws wait also starts a poll leg once every stream is
+/// unhealthy, and the first leg to resolve wins; the losing leg is dropped and
+/// its `WaiterRegistry` entry is removed by the drop guard. Steady-state
+/// ws-healthy issues zero poll RPC calls either way.
 pub struct WsWithPollFallback {
     poll: Arc<dyn Confirmer>,
     ws: Arc<dyn Confirmer>,
@@ -566,6 +622,7 @@ pub struct WsWithPollFallback {
     /// dead node degrades detection speed but never forces the whole proxy to
     /// poll while another node's stream is still delivering confirmations.
     healths: Vec<Arc<AtomicBool>>,
+    poll_on_ws_drop: bool,
 }
 
 impl WsWithPollFallback {
@@ -574,11 +631,28 @@ impl WsWithPollFallback {
         ws: Arc<dyn Confirmer>,
         healths: Vec<Arc<AtomicBool>>,
     ) -> Self {
-        Self { poll, ws, healths }
+        Self {
+            poll,
+            ws,
+            healths,
+            poll_on_ws_drop: false,
+        }
+    }
+
+    /// Take over with a poll leg when every ws stream drops mid-wait.
+    pub fn with_poll_on_ws_drop(mut self, on: bool) -> Self {
+        self.poll_on_ws_drop = on;
+        self
     }
 
     fn any_healthy(&self) -> bool {
         self.healths.iter().any(|h| h.load(Ordering::SeqCst))
+    }
+
+    async fn until_ws_dropped(&self) {
+        while self.any_healthy() {
+            tokio::time::sleep(WS_DROP_WATCH).await;
+        }
     }
 }
 
@@ -590,10 +664,19 @@ impl Confirmer for WsWithPollFallback {
         ctx: ConfirmContext,
         deadline: Instant,
     ) -> anyhow::Result<()> {
-        if self.any_healthy() {
-            self.ws.await_confirmed(sig, ctx, deadline).await
-        } else {
+        if !self.any_healthy() {
+            return self.poll.await_confirmed(sig, ctx, deadline).await;
+        }
+        if !self.poll_on_ws_drop {
+            return self.ws.await_confirmed(sig, ctx, deadline).await;
+        }
+        let takeover = async {
+            self.until_ws_dropped().await;
             self.poll.await_confirmed(sig, ctx, deadline).await
+        };
+        tokio::select! {
+            r = self.ws.await_confirmed(sig, ctx, deadline) => r,
+            r = takeover => r,
         }
     }
 }
@@ -1264,5 +1347,245 @@ mod tests {
             format!("{err:?}").contains("poll"),
             "all streams down must fall back to poll, got {err:?}"
         );
+    }
+
+    // ---- poll_on_ws_drop ----
+
+    /// Waits to the deadline, then fails: a ws stream that never delivers.
+    struct SilentWs;
+
+    #[async_trait]
+    impl Confirmer for SilentWs {
+        async fn await_confirmed(
+            &self,
+            _sig: Signature,
+            _ctx: ConfirmContext,
+            deadline: Instant,
+        ) -> anyhow::Result<()> {
+            tokio::time::sleep_until(deadline).await;
+            Err(anyhow::anyhow!("ws timeout"))
+        }
+    }
+
+    /// Confirms after `after`, counting how often it was asked.
+    struct PollAfter {
+        after: Duration,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Confirmer for PollAfter {
+        async fn await_confirmed(
+            &self,
+            _sig: Signature,
+            _ctx: ConfirmContext,
+            _deadline: Instant,
+        ) -> anyhow::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.after).await;
+            Ok(())
+        }
+    }
+
+    fn drop_fixture(
+        on: bool,
+        healthy_at_start: bool,
+    ) -> (Arc<WsWithPollFallback>, Arc<AtomicBool>, Arc<AtomicUsize>) {
+        let health = Arc::new(AtomicBool::new(healthy_at_start));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let poll = Arc::new(PollAfter {
+            after: Duration::from_millis(30),
+            calls: calls.clone(),
+        });
+        let c = WsWithPollFallback::new(poll, Arc::new(SilentWs), vec![health.clone()])
+            .with_poll_on_ws_drop(on);
+        (Arc::new(c), health, calls)
+    }
+
+    #[test]
+    fn poll_on_ws_drop_defaults_off_and_parses() {
+        let cfg: ConfirmConfig = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.poll_on_ws_drop);
+        let cfg: ConfirmConfig =
+            serde_json::from_str(r#"{"mode":"ws","poll_on_ws_drop":true}"#).unwrap();
+        assert!(cfg.poll_on_ws_drop);
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_ws_wait_is_resolved_by_poll_when_the_stream_drops() {
+        let (c, health, calls) = drop_fixture(true, true);
+        let started = std::time::Instant::now();
+        let waiter = tokio::spawn({
+            let c = c.clone();
+            async move {
+                c.await_confirmed(
+                    Signature::new_unique(),
+                    ConfirmContext::Single,
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "ws healthy: no poll yet");
+        health.store(false, Ordering::SeqCst);
+        waiter.await.unwrap().expect("poll resolves the wait");
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn with_the_flag_off_a_ws_wait_rides_to_its_deadline() {
+        let (c, health, calls) = drop_fixture(false, true);
+        let waiter = tokio::spawn({
+            let c = c.clone();
+            async move {
+                c.await_confirmed(
+                    Signature::new_unique(),
+                    ConfirmContext::Single,
+                    Instant::now() + Duration::from_millis(600),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        health.store(false, Ordering::SeqCst);
+        let err = waiter.await.unwrap().unwrap_err();
+        assert!(format!("{err:?}").contains("ws timeout"), "{err:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "flag off: never polls mid-wait");
+    }
+
+    #[tokio::test]
+    async fn with_the_flag_on_ws_never_healthy_polls_as_before() {
+        let (c, _health, calls) = drop_fixture(true, false);
+        c.await_confirmed(
+            Signature::new_unique(),
+            ConfirmContext::Single,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_healthy_ws_that_delivers_never_starts_a_poll_leg() {
+        let health = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let poll = Arc::new(PollAfter {
+            after: Duration::ZERO,
+            calls: calls.clone(),
+        });
+        let ws = Arc::new(MockConfirmer { ok: true, delay_ms: 20, label: "ws" });
+        let c = WsWithPollFallback::new(poll, ws, vec![health]).with_poll_on_ws_drop(true);
+        for _ in 0..5 {
+            c.await_confirmed(
+                Signature::new_unique(),
+                ConfirmContext::Single,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_wait_leaks_no_waiter() {
+        let registry = WaiterRegistry::default();
+        let sig = Signature::new_unique();
+        let task = tokio::spawn({
+            let registry = registry.clone();
+            async move {
+                registry
+                    .await_confirmed(sig, Instant::now() + Duration::from_secs(60))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(registry.pending_sigs().await, vec![sig]);
+        task.abort();
+        let _ = task.await;
+        assert!(registry.pending_sigs().await.is_empty(), "entry left behind");
+
+        // A timeout and a normal resolve leave nothing either.
+        let timed_out = registry
+            .await_confirmed(sig, Instant::now() + Duration::from_millis(20))
+            .await;
+        assert!(timed_out.is_err());
+        assert!(registry.pending_sigs().await.is_empty());
+        let r2 = registry.clone();
+        let wait = tokio::spawn(async move {
+            r2.await_confirmed(sig, Instant::now() + Duration::from_secs(5)).await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        registry.resolve(&sig, SigOutcome::Confirmed).await;
+        wait.await.unwrap().unwrap();
+        assert!(registry.pending_sigs().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_guard_does_not_remove_a_newer_waiter_of_the_same_sig() {
+        let registry = WaiterRegistry::default();
+        let sig = Signature::new_unique();
+        let first = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.await_confirmed(sig, Instant::now() + Duration::from_secs(60)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let second = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.await_confirmed(sig, Instant::now() + Duration::from_secs(60)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // The first waiter's sender was replaced; it ends with "dropped".
+        assert!(first.await.unwrap().is_err());
+        assert_eq!(registry.pending_sigs().await, vec![sig], "second still registered");
+        registry.resolve(&sig, SigOutcome::Confirmed).await;
+        second.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_losing_ws_leg_leaves_no_entry_in_the_real_registries() {
+        struct NeverEmits;
+        #[async_trait]
+        impl LogStreamSource for NeverEmits {
+            async fn run(&self, sink: mpsc::UnboundedSender<(Signature, SigOutcome)>) {
+                sink.closed().await;
+            }
+        }
+        struct ConfirmsAll;
+        #[async_trait]
+        impl SignatureStatusSource for ConfirmsAll {
+            async fn poll_statuses(&self, sigs: &[Signature]) -> anyhow::Result<Vec<SigOutcome>> {
+                Ok(vec![SigOutcome::Confirmed; sigs.len()])
+            }
+        }
+        let ws = Arc::new(ProgramLogSubConfirmer::new(vec![Arc::new(NeverEmits)]));
+        let poll = Arc::new(BatchedPollConfirmer::new(
+            Arc::new(ConfirmsAll),
+            Duration::from_millis(20),
+        ));
+        let health = Arc::new(AtomicBool::new(true));
+        let c = Arc::new(
+            WsWithPollFallback::new(poll.clone(), ws.clone(), vec![health.clone()])
+                .with_poll_on_ws_drop(true),
+        );
+        let task = tokio::spawn({
+            let c = c.clone();
+            async move {
+                c.await_confirmed(
+                    Signature::new_unique(),
+                    ConfirmContext::Single,
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        health.store(false, Ordering::SeqCst);
+        task.await.unwrap().expect("poll resolves it");
+        assert!(ws.registry.pending_sigs().await.is_empty(), "ws entry leaked");
+        assert!(poll.registry.pending_sigs().await.is_empty(), "poll entry leaked");
     }
 }

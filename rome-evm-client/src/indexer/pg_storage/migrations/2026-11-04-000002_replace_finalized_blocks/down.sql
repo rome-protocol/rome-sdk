@@ -1,0 +1,2 @@
+DROP PROCEDURE IF EXISTS invalidate_rome_from_slot(BIGINT);
+DROP PROCEDURE IF EXISTS replace_finalized_block(BIGINT, BIGINT, BYTEA, TEXT, BIGINT);
