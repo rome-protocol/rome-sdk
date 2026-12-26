@@ -12,6 +12,7 @@ use {
         EmulationLike, EmulatorBackend, EmulatorBackendError, ExitReasonLike, FlowLike, ItemLike,
         RollupInfoLocal, RomeAccountLike, VmLike,
     },
+    crate::read_watch::ReadWatch,
     async_trait::async_trait,
     emulator::{account_storage::AccountStorage, Emulation},
     ethers::types::{H160, H256, U256},
@@ -174,24 +175,40 @@ impl EmulatorBackend for InprocEmulator {
         let storage = self.storage(account_overrides);
         let legacy = build_legacy(from, to, data, value, gas_limit, chain_id);
 
-        let emulation =
-            run_blocking(move || emulator::eth_call(&program_id, legacy, storage, &signer)).await?;
+        // A precompile turns a failed read into a revert: the reads tell a node
+        // failure apart.
+        let watch = ReadWatch::new(storage);
+        let storage: Arc<dyn AccountStorage> = watch.clone();
+        let result = async move {
+            let emulation =
+                run_blocking(move || emulator::eth_call(&program_id, legacy, storage, &signer))
+                    .await?;
 
-        if let Err(e) = crate::util::check_exit_reason(&emulation) {
-            return Err(match e {
-                crate::error::RomeEvmError::EmulationRevert(mes, hex) => {
-                    EmulatorBackendError::Revert(mes, hex)
-                }
-                other => EmulatorBackendError::Inproc(other.to_string()),
-            });
+            if let Err(e) = crate::util::check_exit_reason(&emulation) {
+                return Err(match e {
+                    crate::error::RomeEvmError::EmulationRevert(mes, hex) => {
+                        EmulatorBackendError::Revert(mes, hex)
+                    }
+                    other => EmulatorBackendError::Inproc(other.to_string()),
+                });
+            }
+
+            let vm = emulation
+                .vm
+                .as_ref()
+                .ok_or_else(|| EmulatorBackendError::Inproc("vm expected".to_string()))?;
+
+            Ok::<Vec<u8>, EmulatorBackendError>(vm.return_value.clone().unwrap_or_default())
         }
+        .await;
 
-        let vm = emulation
-            .vm
-            .as_ref()
-            .ok_or_else(|| EmulatorBackendError::Inproc("vm expected".to_string()))?;
-
-        Ok(vm.return_value.clone().unwrap_or_default())
+        result.map_err(|e| {
+            if watch.unanswered() {
+                EmulatorBackendError::ReadUnanswered(Box::new(e))
+            } else {
+                e
+            }
+        })
     }
 
     async fn eth_get_balance(

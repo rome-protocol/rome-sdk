@@ -7,6 +7,7 @@ use {
     pyth_hermes_client::Error as PythError,
     rlp::DecoderError,
     rome_evm::error::RomeProgramError,
+    rome_solana::failover::{no_answer_from_node, no_answer_text},
     solana_client::client_error::ClientError,
     solana_sdk::{
         clock::Slot, instruction::InstructionError, program_error::ProgramError, pubkey::Pubkey,
@@ -58,6 +59,17 @@ pub enum RomeEvmError {
 
     #[error("custom error: {0}")]
     Custom(String),
+
+    /// A send that failed because the Solana node gave no answer. It prints like
+    /// [`RomeEvmError::Custom`], so the message is the same for a caller that does
+    /// not tell them apart.
+    #[error("custom error: {0}")]
+    SolanaTransport(String),
+
+    /// The error of work during which an account read got no answer from the node:
+    /// a precompile turns such a read into a revert. It prints like the error it holds.
+    #[error("{0}")]
+    ReadUnanswered(Box<RomeEvmError>),
 
     #[error("Transaction must include chainId")]
     NoChainId,
@@ -148,6 +160,32 @@ pub enum RomeEvmError {
 
     #[error("Incorrect request")]
     InvalidRequest,
+}
+
+impl RomeEvmError {
+    /// The Solana node could not be reached or gave no usable answer (see
+    /// [`no_answer_from_node`]), whichever variant carries the failure.
+    pub fn is_no_answer_from_node(&self) -> bool {
+        match self {
+            Self::RpcClientError(e) => no_answer_from_node(e),
+            Self::RomeProgramError(RomeProgramError::RpcClientError(e)) => no_answer_from_node(e),
+            Self::SolanaTransport(_) | Self::ReadUnanswered(_) => true,
+            Self::EmulationError(text) | Self::Custom(text) => no_answer_text(text),
+            // A panic on the blocking pool: its message holds the read error.
+            Self::JoinError(e) => no_answer_text(&e.to_string()),
+            _ => false,
+        }
+    }
+
+    /// `self`, marked when an account read of the work that failed got no answer
+    /// (`unanswered`, see `ReadWatch`) and the error does not say so itself.
+    pub fn after_reads(self, unanswered: bool) -> Self {
+        if unanswered && !self.is_no_answer_from_node() {
+            Self::ReadUnanswered(Box::new(self))
+        } else {
+            self
+        }
+    }
 }
 
 impl From<ClientError> for RomeEvmError {
@@ -253,6 +291,9 @@ impl From<crate::emulator_backend::EmulatorBackendError> for RomeEvmError {
             #[cfg(feature = "emulator-inproc")]
             // `.into()` goes through `From<RomeProgramError>` (URL scrub).
             EmulatorBackendError::Rome(inner) => inner.into(),
+            EmulatorBackendError::ReadUnanswered(inner) => {
+                RomeEvmError::from(*inner).after_reads(true)
+            }
             #[cfg(any(feature = "emulator-inproc", feature = "emulator-rpc"))]
             EmulatorBackendError::Revert(mes, hex) => RomeEvmError::EmulationRevert(mes, hex),
             other => RomeEvmError::EmulationError(rome_solana::redact::redact_urls_in(
@@ -266,6 +307,49 @@ impl From<crate::emulator_backend::EmulatorBackendError> for RomeEvmError {
 mod redact_tests {
     use super::*;
     use solana_client::client_error::ClientErrorKind;
+
+    fn client_error(kind: ClientErrorKind) -> ClientError {
+        ClientError::from(kind)
+    }
+
+    /// A node that gave no answer is told apart in every variant that carries it;
+    /// reverts, emulation errors and program errors are not.
+    #[test]
+    fn no_answer_from_node_is_found_in_every_carrier() {
+        let io = || {
+            client_error(ClientErrorKind::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            )))
+        };
+        assert!(RomeEvmError::from(io()).is_no_answer_from_node());
+        assert!(RomeEvmError::from(RomeProgramError::RpcClientError(io())).is_no_answer_from_node());
+        assert!(RomeEvmError::SolanaTransport("x".into()).is_no_answer_from_node());
+        let panic_text = format!(
+            "task 1 panicked with message \"error to get balance: {:?}\"",
+            RomeProgramError::RpcClientError(io())
+        );
+        assert!(RomeEvmError::EmulationError(panic_text.clone()).is_no_answer_from_node());
+        assert!(RomeEvmError::Custom(panic_text).is_no_answer_from_node());
+
+        let answered = client_error(ClientErrorKind::Custom("preflight".into()));
+        assert!(!RomeEvmError::from(answered).is_no_answer_from_node());
+        for e in [
+            RomeEvmError::EmulationRevert("RpcClientError(".into(), "0x".into()),
+            RomeEvmError::EmulationError("StepLimitReached".into()),
+            RomeEvmError::Custom("confirm abc: InstructionError(0, Custom(1))".into()),
+            RomeEvmError::RomeProgramError(RomeProgramError::InsufficientLamports(
+                Default::default(),
+                1,
+            )),
+        ] {
+            assert!(!e.is_no_answer_from_node(), "{e:?}");
+        }
+        assert_eq!(
+            RomeEvmError::SolanaTransport("m".into()).to_string(),
+            RomeEvmError::Custom("m".into()).to_string(),
+        );
+    }
 
     fn leaky() -> ClientError {
         ClientError::from(ClientErrorKind::Custom(

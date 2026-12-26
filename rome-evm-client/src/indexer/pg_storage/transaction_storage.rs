@@ -18,7 +18,7 @@ use {
         Connection, PgConnection, QueryableByName, RunQueryDsl,
     },
     ethers::{
-        abi::AbiEncode,
+        abi::{ethereum_types::BloomInput, AbiEncode},
         prelude::{Address, Bloom, Log, OtherFields, Transaction, TransactionReceipt, TxHash, U64},
         types::{H256, U256},
     },
@@ -59,6 +59,21 @@ pub struct TransactionStorage {
     /// tries the id as the old id (the signing hash) of a Solana-wallet tx stored under a
     /// sender-bound id (off by default; see `get_transaction_v1_alias`).
     solana_v1_old_id_lookup: bool,
+    /// `fill_block_fields`: a receipt's `logsBloom` is computed from its logs (off by
+    /// default; a block's bloom and roots are filled by `EthereumBlockStorage`).
+    fill_block_fields: bool,
+}
+
+/// The Ethereum bloom of `logs`: every log's address and topics.
+fn logs_bloom<'a>(logs: impl IntoIterator<Item = &'a Log>) -> Bloom {
+    let mut bloom = Bloom::default();
+    for log in logs {
+        bloom.accrue(BloomInput::Raw(log.address.as_bytes()));
+        for topic in &log.topics {
+            bloom.accrue(BloomInput::Raw(topic.as_bytes()));
+        }
+    }
+    bloom
 }
 
 /// Estimated size of one log in the JSON-RPC response, in bytes: the fixed fields and
@@ -98,7 +113,48 @@ impl TransactionStorage {
             receipt_log_index_fix: false,
             one_leg_per_evm_tx: false,
             solana_v1_old_id_lookup: false,
+            fill_block_fields: false,
         }
+    }
+
+    /// Compute a receipt's `logsBloom` from its logs (`fill_block_fields`; off by
+    /// default). Off keeps the empty bloom.
+    pub fn with_fill_block_fields(mut self, on: bool) -> Self {
+        self.fill_block_fields = on;
+        self
+    }
+
+    fn fill_receipt(&self, mut receipt: TransactionReceipt) -> TransactionReceipt {
+        if self.fill_block_fields {
+            receipt.logs_bloom = logs_bloom(&receipt.logs);
+        }
+        receipt
+    }
+
+    /// The bloom of every log in block `number`, over the same transactions
+    /// `get_block_receipts` returns. One query.
+    pub async fn get_block_logs_bloom(&self, number: U64) -> ProgramResult<Bloom> {
+        #[derive(QueryableByName)]
+        struct LogsOfTx {
+            #[diesel(sql_type = Nullable<Jsonb>)]
+            logs: Option<serde_json::Value>,
+        }
+        let rows: Vec<LogsOfTx> = self
+            .read(move |conn| {
+                Ok(diesel::sql_query(
+                    "SELECT tx_result -> 'logs' AS logs FROM get_block_receipts_data($1)",
+                )
+                .bind::<BigInt, _>(number.as_u64() as i64)
+                .load(conn)?)
+            })
+            .await?;
+
+        let mut bloom = Bloom::default();
+        for logs in rows.into_iter().filter_map(|row| row.logs) {
+            let logs: Vec<Log> = serde_json::from_value(logs)?;
+            bloom.accrue_bloom(&logs_bloom(&logs));
+        }
+        Ok(bloom)
     }
 
     /// Answer a lookup by the old id of a Solana-wallet tx stored under a sender-bound id
@@ -1101,7 +1157,9 @@ impl TransactionStorage {
             );
         }
 
-        Ok(results.last_key_value().map(|(_, receipt)| receipt.clone()))
+        Ok(results
+            .last_key_value()
+            .map(|(_, receipt)| self.fill_receipt(receipt.clone())))
     }
 
     /// Look up the Solana transaction signatures that executed a given EVM
@@ -1597,12 +1655,12 @@ impl TransactionStorage {
             let receipt_params: ReceiptParams = serde_json::from_value(row.receipt_params)?;
             let tx_result: TxResult = serde_json::from_value(row.tx_result)?;
 
-            receipts.push(new_receipt(
+            receipts.push(self.fill_receipt(new_receipt(
                 &tx,
                 tx_result,
                 receipt_params,
                 self.receipt_log_index_fix,
-            ));
+            )));
         }
 
         Ok(Some(receipts))
@@ -2398,6 +2456,143 @@ mod test {
         }
 
         // `testdb` drops here -> the throwaway DB is torn down (incl. on panic).
+    }
+
+    // ---------- fill_block_fields ----------
+
+    // Blooms of the fixture's logs, computed outside this code (a keccak-256 and the
+    // three-bit rule written from the specification).
+    const BLOOM_TX_A: &str = "0x00000000000000000004000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080000000000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000000000000000040000000000001000000000000000100000000000000000400000000000000000000000000000000000000000000000000000000000000100010000000000000000001000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000";
+    const BLOOM_TX_B: &str = "0x00000000020000000000000000000000000000000000000000000200400000000000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000";
+    const BLOOM_BLOCK: &str = "0x00000000020000000004000000000000000000000000000000000200400000000000000000000000000000000000000000000000000000080000000000000400000000000000000000000000000000000000040000000000000000000000000000000000000000000000000000000000040000000000001000000000000000100000000000000000400000000000000010000000000000000000000000000000000000000000000100010000000000000000001000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000002000000000000000000100000000000000000000000000000";
+    const EMPTY_LIST_ROOT: &str =
+        "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421";
+
+    /// Give a tx seeded by `seed_block_at` a body the block and receipt reads can decode.
+    fn seed_body(pool: &PgPool, tx_hash: H256, nonce: u64) {
+        let tx = Transaction {
+            nonce: U256::from(nonce),
+            to: Some(Address::from([0xcd; 20])),
+            gas: U256::from(1_500_000),
+            transaction_type: Some(U64::from(2)),
+            max_fee_per_gas: Some(U256::zero()),
+            max_priority_fee_per_gas: Some(U256::zero()),
+            access_list: Some(Default::default()),
+            chain_id: Some(U256::from(1001)),
+            ..Default::default()
+        };
+        diesel::sql_query("UPDATE evm_tx SET rlp = $1, from_address = $2 WHERE tx_hash = $3;")
+            .bind::<Binary, _>(tx.rlp().to_vec())
+            .bind::<VarChar, _>(format!("0x{}", "ee".repeat(20)))
+            .bind::<VarChar, _>(format!("0x{:x}", tx_hash))
+            .execute(&mut pool.get().unwrap())
+            .expect("set rlp");
+    }
+
+    fn without_filled_fields(mut v: serde_json::Value) -> serde_json::Value {
+        let fields = v.as_object_mut().expect("a block object");
+        for k in ["logsBloom", "transactionsRoot", "receiptsRoot"] {
+            assert!(fields.remove(k).is_some(), "{k} is served");
+        }
+        v
+    }
+
+    /// T2: with `fill_block_fields` on, a receipt's bloom is that of its logs, a block's
+    /// is the OR of its receipts, and a block with transactions does not show the
+    /// empty-list root. Off is what it was.
+    #[tokio::test]
+    async fn fill_block_fields_fills_bloom_and_roots_on_read() {
+        use crate::indexer::ethereum_block_storage::EthereumBlockStorage as _;
+
+        let Some(testdb) = TestDb::create() else {
+            eprintln!(
+                "SKIP: HERCULES_TEST_DATABASE_URL unset (storage tests need a live Postgres)"
+            );
+            return;
+        };
+        let pool = testdb.pool();
+        let (tx_a, tx_b, tx_c) = (
+            H256::from_low_u64_be(0xAA),
+            H256::from_low_u64_be(0xBB),
+            H256::from_low_u64_be(0xCC),
+        );
+        let topic = |b: u8| H256::from([b; 32]);
+        let logs_a = vec![
+            evt_log(Address::from([0x11; 20]), vec![topic(0xa0), topic(0xa1)]),
+            evt_log(Address::from([0x22; 20]), vec![]),
+        ];
+        let logs_b = vec![evt_log(Address::from([0x33; 20]), vec![topic(0xb0)])];
+        // Block 100: two txs with logs. 101: no txs. 102: a tx without logs.
+        seed_logged_block(&pool, 100, &[(tx_a, logs_a), (tx_b, logs_b)]);
+        seed_logged_block(&pool, 101, &[]);
+        seed_logged_block(&pool, 102, &[(tx_c, vec![])]);
+        for (nonce, tx) in [tx_a, tx_b, tx_c].into_iter().enumerate() {
+            seed_body(&pool, tx, nonce as u64);
+        }
+
+        let today = EthereumBlockStorage::new(pool.clone());
+        let off = EthereumBlockStorage::new(pool.clone()).with_fill_block_fields(false);
+        let on = EthereumBlockStorage::new(pool.clone()).with_fill_block_fields(true);
+        let zero_bloom = format!("0x{}", "0".repeat(512));
+        let marker = format!("0x{:x}", H256::from_low_u64_be(1));
+
+        async fn block(s: &EthereumBlockStorage, n: u64, full: bool) -> serde_json::Value {
+            let block = s.get_block_by_number(U64::from(n), full).await.unwrap().unwrap();
+            serde_json::to_value(block).unwrap()
+        }
+
+        let mut filled_forms = vec![];
+        for full in [false, true] {
+            let before = block(&today, 100, full).await;
+            assert_eq!(before.to_string(), block(&off, 100, full).await.to_string());
+            assert_eq!(before["logsBloom"], zero_bloom.as_str());
+            assert_eq!(before["transactionsRoot"], EMPTY_LIST_ROOT);
+            assert_eq!(before["receiptsRoot"], EMPTY_LIST_ROOT);
+
+            let filled = block(&on, 100, full).await;
+            assert_eq!(filled["logsBloom"], BLOOM_BLOCK);
+            assert_eq!(filled["transactionsRoot"], marker.as_str());
+            assert_eq!(filled["receiptsRoot"], marker.as_str());
+            assert_eq!(
+                without_filled_fields(filled.clone()),
+                without_filled_fields(before),
+                "nothing else changes"
+            );
+            filled_forms.push(filled);
+
+            assert_eq!(
+                block(&on, 101, full).await.to_string(),
+                block(&off, 101, full).await.to_string(),
+                "a block without transactions is unchanged"
+            );
+            let no_logs = block(&on, 102, full).await;
+            assert_eq!(no_logs["logsBloom"], zero_bloom.as_str());
+            assert_eq!(no_logs["transactionsRoot"], marker.as_str());
+        }
+        for k in ["logsBloom", "transactionsRoot", "receiptsRoot", "hash"] {
+            assert_eq!(filled_forms[0][k], filled_forms[1][k], "both forms agree on {k}");
+        }
+
+        let number = U64::from(100);
+        let receipts = on.get_block_receipts(number).await.unwrap().unwrap();
+        let blooms: Vec<String> = receipts
+            .iter()
+            .map(|r| format!("0x{:x}", r.logs_bloom))
+            .collect();
+        assert_eq!(blooms, [BLOOM_TX_A, BLOOM_TX_B]);
+        let mut or = ethers::types::Bloom::default();
+        receipts.iter().for_each(|r| or.accrue_bloom(&r.logs_bloom));
+        assert_eq!(format!("0x{:x}", or), BLOOM_BLOCK);
+        let one = on.get_transaction_receipt(&tx_b).await.unwrap().unwrap();
+        assert_eq!(format!("0x{:x}", one.logs_bloom), BLOOM_TX_B);
+
+        let json = |v| serde_json::to_string(&v).unwrap();
+        assert_eq!(
+            json(off.get_block_receipts(number).await.unwrap()),
+            json(today.get_block_receipts(number).await.unwrap()),
+        );
+        let off_one = off.get_transaction_receipt(&tx_b).await.unwrap().unwrap();
+        assert_eq!(off_one.logs_bloom, ethers::types::Bloom::default());
     }
 
     // ---------- eth_getLogs storage-layer tests ----------

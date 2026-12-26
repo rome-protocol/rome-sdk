@@ -98,18 +98,18 @@ Use these versions together:
 
 | Repository | Version |
 |------------|---------|
-| `rome-sdk` | `v0.9.0` |
+| `rome-sdk` | `v0.9.1` |
 | `mollusk` | `v0.9.0` (required) |
 | `rome-evm` | `v0.9.0` (commit `5ae501d`) |
 
-`rome-sdk` `v0.9.0` needs `mollusk` `v0.9.0`: it uses functions that earlier `mollusk`
+`rome-sdk` `v0.9.1` needs `mollusk` `v0.9.0`: it uses functions that earlier `mollusk`
 revisions do not have.
 
 Clone all three next to each other:
 
 ```bash
 mkdir rome && cd rome
-git clone --branch v0.9.0 https://github.com/rome-protocol/rome-sdk.git
+git clone --branch v0.9.1 https://github.com/rome-protocol/rome-sdk.git
 git clone --branch v0.9.0 https://github.com/rome-protocol/rome-evm.git
 git clone --branch v0.9.0 https://github.com/rome-protocol/mollusk.git
 # rome/

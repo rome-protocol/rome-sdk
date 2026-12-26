@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.9.1]
+
+Needs `mollusk` `v0.9.0`, as `v0.9.0` does. The new setting is off unless set.
+
+### Added
+
+- `ethereum_storage.fill_block_fields` (`pg_storage`): blocks and receipts are read with
+  `logsBloom` computed from their logs, and a block with transactions with a `transactionsRoot`
+  and `receiptsRoot` that are not the empty-list root. Nothing stored changes.
+- `RomeEvmError::SolanaTransport` and `RomeEvmError::is_no_answer_from_node`: a send that failed
+  because the Solana node gave no answer is told apart from a failed transaction. It prints like
+  `Custom`, so messages are unchanged. `rome_solana::failover::no_answer_from_node` adds HTTP 429
+  to the transport classes and leaves out -32005.
+- Settings of the proxy that go with this release:
+  [`docs/PROXY_STORAGE_AND_PRICE_SETTINGS.md`](docs/PROXY_STORAGE_AND_PRICE_SETTINGS.md) 1.14.
+
 ## [0.9.0]
 
 Changes since the first source-available release. This release needs `mollusk` `v0.9.0`.

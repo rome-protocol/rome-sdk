@@ -421,6 +421,10 @@ pub struct EthereumBlockStorage {
     /// `clean_from_slot_removes_logs_and_legs`: `clean_from_slot` also deletes the `evm_log`
     /// and `evm_tx_sol_tx` rows of the removed slots (off by default).
     clean_removes_logs_and_legs: bool,
+    /// `fill_block_fields`: blocks and receipts read back with their `logsBloom`, and a
+    /// block with transactions with roots that are not the empty-list root (off by
+    /// default). Computed on read; nothing stored changes.
+    fill_block_fields: bool,
 }
 
 impl EthBlock {
@@ -621,7 +625,17 @@ impl EthereumBlockStorage {
             pg_reads_off_workers: false,
             admission: None,
             clean_removes_logs_and_legs: false,
+            fill_block_fields: false,
         }
+    }
+
+    /// Fill `logsBloom`, `transactionsRoot` and `receiptsRoot` when a block or receipt
+    /// is read (`fill_block_fields`; off by default). The roots are the marker value 1,
+    /// not real tries: clients only check them against the empty-list root.
+    pub fn with_fill_block_fields(mut self, on: bool) -> Self {
+        self.transaction_storage = self.transaction_storage.with_fill_block_fields(on);
+        self.fill_block_fields = on;
+        self
     }
 
     /// Make `clean_from_slot` also delete the `evm_log` and `evm_tx_sol_tx` rows of the
@@ -726,6 +740,21 @@ impl EthereumBlockStorage {
                 r.number, r.slot_number
             ))),
         }
+    }
+
+    /// `fill_block_fields` for a block that has transactions. `header` lists them, so
+    /// `get_block_base` gives its roots the non-empty marker.
+    async fn fill_block<B>(
+        &self,
+        block: &mut Block<B>,
+        header: &EthBlock,
+        number: U64,
+    ) -> ProgramResult<()> {
+        let base = header.get_block_base::<B>();
+        block.transactions_root = base.transactions_root;
+        block.receipts_root = base.receipts_root;
+        block.logs_bloom = Some(self.transaction_storage.get_block_logs_bloom(number).await?);
+        Ok(())
     }
 
     /// One read, on the path `pg_reads_off_workers` picks. See `pg_storage::read_conn`.
@@ -1030,9 +1059,9 @@ impl crate::indexer::EthereumBlockStorage for EthereumBlockStorage {
             )));
         }
 
-        let block_header = EthBlock::from_block_header_row(block_header.first().unwrap())?;
+        let mut block_header = EthBlock::from_block_header_row(block_header.first().unwrap())?;
 
-        Ok(Some(if full_transactions {
+        let mut block = if full_transactions {
             let rows: Vec<BlockTransactionRow> = self
                 .read(move |conn| {
                     Ok(diesel::sql_query("SELECT * FROM get_block_transactions($1)")
@@ -1096,7 +1125,23 @@ impl crate::indexer::EthereumBlockStorage for EthereumBlockStorage {
                 transactions: txs,
                 ..block_header.get_block_base()
             })
-        }))
+        };
+
+        if self.fill_block_fields {
+            match &mut block {
+                BlockType::BlockWithTransactions(b) if !b.transactions.is_empty() => {
+                    block_header.transactions = b.transactions.iter().map(|tx| tx.hash).collect();
+                    self.fill_block(b, &block_header, number).await?;
+                }
+                BlockType::BlockWithHashes(b) if !b.transactions.is_empty() => {
+                    block_header.transactions = b.transactions.clone();
+                    self.fill_block(b, &block_header, number).await?;
+                }
+                _ => {}
+            }
+        }
+
+        Ok(Some(block))
     }
 
     async fn blocks_produced(

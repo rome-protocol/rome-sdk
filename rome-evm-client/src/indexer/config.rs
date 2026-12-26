@@ -380,6 +380,14 @@ pub enum EthereumStorageConfig {
         /// the indexers' slot.
         #[serde(default)]
         solana_v1_old_id_lookup: bool,
+        /// Blocks and receipts are read with `logsBloom` computed from their logs, and a
+        /// block with transactions with a `transactionsRoot` and `receiptsRoot` that are not
+        /// the empty-list root (a marker, not a real trie). A block without transactions is
+        /// unchanged. Off by default (absent): an empty bloom and the empty-list root, as
+        /// before. Computed on read; stored data is not changed. One more query for a block
+        /// that has transactions.
+        #[serde(default)]
+        fill_block_fields: bool,
     },
     InMemory,
 }
@@ -399,6 +407,7 @@ impl EthereumStorageConfig {
                 get_logs_max_response_bytes,
                 receipt_log_index_fix,
                 solana_v1_old_id_lookup,
+                fill_block_fields,
             } => {
                 let pool = Arc::new(connection.init()?);
                 if *get_logs_index_bounds && *get_logs_index_bounds_guard {
@@ -412,6 +421,7 @@ impl EthereumStorageConfig {
                         .with_get_logs_index_bounds(*get_logs_index_bounds)
                         .with_receipt_log_index_fix(*receipt_log_index_fix)
                         .with_solana_v1_old_id_lookup(*solana_v1_old_id_lookup)
+                        .with_fill_block_fields(*fill_block_fields)
                         .with_read_admission(pg_storage::ReadAdmission::new(
                             pg_read_max_in_flight.unwrap_or(0),
                             pg_read_max_wait_ms.map(Duration::from_millis),
@@ -657,6 +667,25 @@ mod per_instruction_settings_tests {
         assert!(!parse(""));
         assert!(!parse(r#","receipt_log_index_fix":false"#));
         assert!(parse(r#","receipt_log_index_fix":true"#));
+    }
+
+    /// Absent means off: an existing proxy config keeps today's block and receipt fields.
+    #[test]
+    fn fill_block_fields_is_off_unless_set() {
+        let parse = |extra: &str| -> bool {
+            let json = format!(
+                r#"{{"type":"pg_storage","connection":{{"database_url":"postgres://u:p@h/db"}}{extra}}}"#
+            );
+            match serde_json::from_str::<EthereumStorageConfig>(&json).expect("parses") {
+                EthereumStorageConfig::PgStorage {
+                    fill_block_fields, ..
+                } => fill_block_fields,
+                EthereumStorageConfig::InMemory => unreachable!("pg_storage was given"),
+            }
+        };
+        assert!(!parse(""));
+        assert!(!parse(r#","fill_block_fields":false"#));
+        assert!(parse(r#","fill_block_fields":true"#));
     }
 
     /// Absent means off: an existing proxy config keeps today's lookups and SQL.

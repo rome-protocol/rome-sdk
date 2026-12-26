@@ -19,6 +19,8 @@ pub mod error;
 pub mod indexer;
 pub mod instruction;
 pub mod price_manager;
+#[cfg(feature = "emulator-inproc")]
+pub mod read_watch;
 pub mod resources;
 #[cfg(feature = "emulator-inproc")]
 pub mod solana_emulator;

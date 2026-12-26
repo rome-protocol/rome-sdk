@@ -1114,3 +1114,60 @@ fn the_global_metrics_register_in_the_default_registry() {
         "{names:?}"
     );
 }
+
+/// `no_answer_from_node`: connect errors, timeouts, HTTP 5xx and 429 are a node that
+/// gave no answer; a JSON-RPC error answer and other statuses are not. The same split
+/// holds for the text form, which is what a panic in the emulator leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_answer_from_node_splits_no_answer_from_an_answer() {
+    fn client(url: &str) -> AsyncRpcClient {
+        AsyncRpcClient::new_with_timeout(url.to_string(), Duration::from_millis(500))
+    }
+    async fn error_from(url: &str) -> ClientError {
+        client(url)
+            .get_balance(&Pubkey::new_unique())
+            .await
+            .expect_err("the stub fails this call")
+    }
+    // The single-account read, which wraps its error as "AccountNotFound".
+    async fn account_error_from(url: &str) -> ClientError {
+        let e = client(url)
+            .get_account_with_commitment(&Pubkey::new_unique(), CommitmentConfig::confirmed())
+            .await
+            .expect_err("the stub fails this call");
+        assert!(e.to_string().starts_with("AccountNotFound: pubkey="), "{e}");
+        e
+    }
+    fn split(e: ClientError, expected: bool) {
+        let text = format!("error to get balance: RpcClientError({e:?})");
+        assert_eq!(no_answer_from_node(&e), expected, "typed: {e:?}");
+        assert_eq!(no_answer_text(&text), expected, "text: {text}");
+        let e = sanitize_client_error(e);
+        assert_eq!(no_answer_from_node(&e), expected, "sanitized: {e:?}");
+    }
+
+    let stub = Stub::start();
+    for mode in [Mode::Http(500), Mode::Http(503), Mode::Throttle(0), Mode::Hang] {
+        stub.set(mode);
+        split(error_from(&stub.url).await, true);
+        split(account_error_from(&stub.url).await, true);
+    }
+    for mode in [Mode::Http(400), Mode::RpcErr(-32002), Mode::RpcErr(-32005)] {
+        stub.set(mode);
+        split(error_from(&stub.url).await, false);
+        split(account_error_from(&stub.url).await, false);
+    }
+    let closed = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/", listener.local_addr().unwrap())
+    };
+    split(error_from(&closed).await, true);
+    split(account_error_from(&closed).await, true);
+    // An account that does not exist is an answer.
+    split(
+        ClientError::from(ClientErrorKind::RpcError(RpcError::ForUser(
+            "AccountNotFound: pubkey=11111111111111111111111111111111".to_string(),
+        ))),
+        false,
+    );
+}

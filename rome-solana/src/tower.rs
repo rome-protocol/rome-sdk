@@ -353,7 +353,19 @@ impl SolanaTower {
                         } else {
                             crate::redact::redact_urls_in(&errs.last().unwrap().to_string())
                         };
-                        return Err(anyhow::anyhow!("Failed to send iterative tx: {}", error));
+                        let message = format!("Failed to send iterative tx: {}", error);
+                        // The last leg's `ClientError` stays in the chain (the text is
+                        // unchanged), so a caller can tell a node that gave no answer
+                        // from a transaction that failed.
+                        let last = std::mem::take(&mut unchecked_sigs)
+                            .into_iter()
+                            .filter_map(Result::err)
+                            .last();
+                        return Err(match last {
+                            Some(e) => anyhow::Error::new(crate::redact::sanitize_client_error(e))
+                                .context(message),
+                            None => anyhow::anyhow!(message),
+                        });
                     }
                 }
                 IxExecStepBatch::WaitNextSlot(slot) => loop {

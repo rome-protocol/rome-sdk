@@ -4,12 +4,13 @@ use {
         error::{ProgramResult, RomeEvmError},
         instruction::Instruction as RomeInstruction,
         indexer::parsers::unsigned_tx::{decode_unsigned_eip1559, derive_synthetic_sender},
+        read_watch::ReadWatch,
         tx::{
             pre_ix::{
                 apply_pre_instructions_measured, compose_with_prefix, sized_cu, tx_prefix,
                 PreIxAllowlist, PreIxOutcome, RpcBoundedReader,
             },
-            build_pack_blocking, contain_panic, AllocResource, AtomicTx, DeallocResource, EXTRA_HEAP, Iterable, IterativeTx, OverlayStore,
+            build_pack_on_blocking_pool, contain_panic, AllocResource, AtomicTx, DeallocResource, EXTRA_HEAP, Iterable, IterativeTx, OverlayStore,
             PackLimits, RetryStorage, Treasure, TxBuilder, SENT_CU_PAD,
         },
         util::{metric_count, metric_err, rlp_to_tx_typed},
@@ -29,12 +30,14 @@ use {
     },
     rome_solana::{
         batch::{Context, IxExecStepBatch, OwnedAtomicIxBatch, TxVersion},
+        failover::{no_answer_from_node, no_answer_text},
         indexers::clock::SolanaClockIndexer,
         redact::redact_urls_in,
         solana_rpc_client::SolanaRpcClient,
         tower::SolanaTower,
         tracker::Tracker,
     },
+    solana_client::client_error::ClientError,
     solana_compute_budget::compute_budget_limits::MAX_COMPUTE_UNIT_LIMIT,
     solana_ed25519_program::new_ed25519_instruction_with_signature,
     solana_sdk::{
@@ -382,17 +385,28 @@ impl RomeEVMClient {
         // (`dataSlice`) come from ONE read node (one RPC view for the whole
         // request); built here, on the runtime, and used on the blocking pool.
         let (base, reader) = RpcBoundedReader::pinned(self.rpc_client())?;
+        // A read with no answer marks the error, whichever form it ends in.
+        let watch = ReadWatch::new(base);
+        let base: Arc<dyn AccountStorage> = watch.clone();
+        let unanswered = reader.unanswered_reads();
+        let marked = |e: RomeEvmError| {
+            let sliced = unanswered.load(std::sync::atomic::Ordering::SeqCst);
+            e.after_reads(watch.unanswered() || sliced)
+        };
         let prefix = tx_prefix(&pre_ixs);
         // Mollusk runs are CPU-bound: the blocking pool, panics come back as Err.
         let PreIxOutcome { overlay, cu: pre_cu } = tokio::task::spawn_blocking(move || {
             apply_pre_instructions_measured(base, &reader, &pre_ixs, &allow)
         })
-        .await??;
+        .await
+        .map_err(|e| marked(e.into()))?
+        .map_err(&marked)?;
         let storage: Arc<dyn AccountStorage> = Arc::new(overlay);
 
         let data = external_deposit_data(self.chain_id(), &payer, amount);
         let mut emulation =
-            Self::emulate_with_storage(self.program_id(), &data, &payer, storage, None)?;
+            Self::emulate_with_storage(self.program_id(), &data, &payer, storage, None)
+                .map_err(&marked)?;
         extend_emulation_with_program_cache(
             &mut emulation,
             &self.tx_builder.store,
@@ -529,7 +543,7 @@ impl RomeEVMClient {
             // next-block clock — fresh emulate + fresh state + the branch priced
             // in — and resend. A second failure is surfaced, never looped. This
             // replaces the old identical-resend (the ×3-identical-death shape).
-            Err(err) if is_cu_exceeded(&err) => {
+            Err(RomeEvmError::Custom(err)) if is_cu_exceeded(&err) => {
                 tracing::warn!(
                     ?hash,
                     ?id,
@@ -537,20 +551,18 @@ impl RomeEVMClient {
                 );
                 metric_count("cu_exceeded_recompose");
                 let composed = self.compose_for_send(rlp, ed25519, true).await?;
-                self.send_composed(composed)
-                    .await
-                    .map(|()| id)
-                    .map_err(RomeEvmError::Custom)
+                self.send_composed(composed).await.map(|()| id)
             }
-            Err(err) => Err(RomeEvmError::Custom(err)),
+            Err(err) => Err(err),
         }
     }
 
     /// Send one composed leg through the tower and record metrics. Takes
     /// ownership so the leg's `Resource` (payer + holder) is released on drop
-    /// before any recompose acquires a fresh one. Returns the confirmer's error
-    /// string on failure so the caller can classify it (`is_cu_exceeded`).
-    async fn send_composed(&self, composed: Composed) -> Result<(), String> {
+    /// before any recompose acquires a fresh one. On failure the error holds the
+    /// confirmer's text, so the caller can classify it (`is_cu_exceeded`):
+    /// `SolanaTransport` when the node gave no answer, else `Custom`.
+    async fn send_composed(&self, composed: Composed) -> ProgramResult<()> {
         let Composed {
             mut tx,
             hash,
@@ -593,8 +605,17 @@ impl RomeEVMClient {
                 // The error text goes to the metric, the proxy log and the JSON-RPC caller:
                 // strip provider URLs (API keys ride in the path/query) before any of them.
                 let s = redact_urls_in(&err.to_string());
+                // Read the typed cause before only the text is left.
+                let no_answer = err
+                    .chain()
+                    .any(|c| c.downcast_ref::<ClientError>().is_some_and(no_answer_from_node))
+                    || no_answer_text(&s);
                 metric_err(s.clone(), hash, prefix);
-                Err(s)
+                Err(if no_answer {
+                    RomeEvmError::SolanaTransport(s)
+                } else {
+                    RomeEvmError::Custom(s)
+                })
             }
         }
     }
@@ -675,13 +696,22 @@ impl RomeEVMClient {
                 // (e.g. RPC 503), and a panic on this tokio worker would kill
                 // the caller's packer task for good. On the blocking pool it
                 // becomes an Err for every tx in the group instead.
-                let plan = match build_pack_blocking(emulator, overlay, txs, measure, limits).await
+                let plan = match build_pack_on_blocking_pool(emulator, overlay, txs, measure, limits)
+                    .await
                 {
                     Ok(plan) => plan,
-                    Err(msg) => {
+                    Err(failure) => {
+                        let no_answer = failure.is_no_answer_from_node();
                         return rlps
                             .iter()
-                            .map(|_| Err(RomeEvmError::Custom(msg.clone())))
+                            .map(|_| {
+                                let msg = crate::tx::PACK_PANIC_USER_MSG.to_string();
+                                Err(if no_answer {
+                                    RomeEvmError::SolanaTransport(msg)
+                                } else {
+                                    RomeEvmError::Custom(msg)
+                                })
+                            })
                             .collect();
                     }
                 };
@@ -859,10 +889,15 @@ impl RomeEVMClient {
                         .get_latest_blockhash()
                         .await
                         .map_err(|e| {
-                            RomeEvmError::Custom(format!(
+                            let message = format!(
                                 "bundle dispatch: get_latest_blockhash: {}",
                                 redact_urls_in(&e.to_string())
-                            ))
+                            );
+                            if no_answer_from_node(&e) {
+                                RomeEvmError::SolanaTransport(message)
+                            } else {
+                                RomeEvmError::Custom(message)
+                            }
                         })?;
 
                 let fallback: Option<Arc<dyn SequentialFallback>> =

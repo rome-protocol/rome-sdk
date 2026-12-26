@@ -64,6 +64,10 @@ pub enum EmulatorBackendError {
     #[cfg(any(feature = "emulator-inproc", feature = "emulator-rpc"))]
     #[error("execution reverted: {0}, data: {1}")]
     Revert(String, String),
+    /// The failure of an emulation during which an account read got no answer from
+    /// the node. It prints like the error it holds.
+    #[error("{0}")]
+    ReadUnanswered(Box<EmulatorBackendError>),
 }
 
 #[cfg(feature = "emulator-inproc")]
