@@ -73,6 +73,7 @@ use {
     mollusk::Mollusk,
     rome_solana::{
         batch::OwnedAtomicIxBatch,
+        failover::no_answer_from_node,
         redact::{redact_urls_in, sanitize_client_error},
         solana_rpc_client::SolanaRpcClient,
     },
@@ -94,7 +95,10 @@ use {
         collections::{HashMap, HashSet},
         panic::{catch_unwind, AssertUnwindSafe},
         str::FromStr,
-        sync::{Arc, Mutex},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
         time::{Duration, Instant},
     },
 };
@@ -585,6 +589,7 @@ pub trait BoundedAccountReader: Send + Sync {
 pub struct RpcBoundedReader {
     client: Arc<dyn SolanaRpcClient>,
     runtime: tokio::runtime::Handle,
+    unanswered: Arc<AtomicBool>,
 }
 
 impl RpcBoundedReader {
@@ -593,7 +598,18 @@ impl RpcBoundedReader {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
             RomeEvmError::Custom("pre-instruction accounts: no tokio runtime".to_string())
         })?;
-        Ok(Self { client, runtime })
+        let unanswered = Arc::new(AtomicBool::new(false));
+        Ok(Self {
+            client,
+            runtime,
+            unanswered,
+        })
+    }
+
+    /// Set once a read of this reader got no answer from the node. The error of the
+    /// read is only text, so this is how a caller tells.
+    pub fn unanswered_reads(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.unanswered)
     }
 }
 
@@ -623,7 +639,12 @@ impl BoundedAccountReader for RpcBoundedReader {
     ) -> Result<Vec<Option<Account>>, String> {
         self.runtime
             .block_on(self.client.get_multiple_accounts_sliced(keys, slice_len))
-            .map_err(|e| redact_urls_in(&sanitize_client_error(e).to_string()))
+            .map_err(|e| {
+                if no_answer_from_node(&e) {
+                    self.unanswered.store(true, Ordering::SeqCst);
+                }
+                redact_urls_in(&sanitize_client_error(e).to_string())
+            })
     }
 }
 
@@ -3836,5 +3857,29 @@ mod tests {
         ixs[0].accounts[0].pubkey = broke;
         let why = f.same_as_before(&ixs).expect_err("the payer has nothing");
         assert!(why.starts_with("pre-instruction 0: "), "{why}");
+    }
+
+    /// A sliced read that reaches no node is remembered; its error is only text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_bounded_reader_records_a_node_that_gave_no_answer() {
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}/", listener.local_addr().unwrap())
+        };
+        let client: Arc<dyn SolanaRpcClient> = Arc::new(
+            solana_client::nonblocking::rpc_client::RpcClient::new(closed),
+        );
+        let reader = RpcBoundedReader::new(client).unwrap();
+        let unanswered = reader.unanswered_reads();
+        assert!(!unanswered.load(Ordering::SeqCst));
+
+        let read = tokio::task::spawn_blocking(move || {
+            reader.get_multiple_accounts_sliced(&[Pubkey::new_unique()], 8)
+        })
+        .await
+        .unwrap();
+
+        assert!(read.is_err());
+        assert!(unanswered.load(Ordering::SeqCst));
     }
 }

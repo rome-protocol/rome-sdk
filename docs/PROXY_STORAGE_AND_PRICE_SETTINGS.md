@@ -39,6 +39,7 @@ named `storage.*`, `block_loader.*` or `rollup_indexer.*` belong to Hercules.
 | `storage.one_leg_per_evm_tx` | `false` | Writes an `evm_tx_sol_tx` row for every EVM tx of a Solana tx. See 1.8. |
 | `storage.clean_from_slot_removes_logs_and_legs` | `false` | The cleanup of a slot range also deletes its `evm_log` and `evm_tx_sol_tx` rows. Needs migration `2026-11-04-000002`. |
 | `ethereum_storage.receipt_log_index_fix` | `false` | A receipt's `logIndex` equals the one `eth_getLogs` returns. Changes reads only. |
+| `ethereum_storage.fill_block_fields` | `false` | Blocks and receipts are served with `logsBloom`; a block with transactions no longer shows the empty-list `transactionsRoot` and `receiptsRoot`. Changes reads only. See 1.14. |
 | `solana.single_account_reads_via_multiple` | `false` | A single-account read uses `getMultipleAccounts`, so a node error stays a transport error. Needs the in-process emulator build. |
 | `measure_unlimited_log` (proxy, top level) | `false` | The CU and heap measurement keeps the whole program log. Turn it on only when the RPC nodes record the full log and `reject_truncated_logs` is on. |
 | `iterative_consolidate_high_heap` (proxy, top level) | `false` | Iterative plans also consolidate legs whose heap peak is above the headroom line. |
@@ -47,6 +48,7 @@ named `storage.*`, `block_loader.*` or `rollup_indexer.*` belong to Hercules.
 | `rollup_indexer.block_parser.solana_v1_sender_bound_id_slot`, `ethereum_storage.solana_v1_old_id_lookup`, `solana_v1_sender_bound_id` | off | Sender-bound ids for Solana-wallet transactions. See 1.11. |
 | `block_loader.client.emergency_providers` | absent | Solana RPC providers tried after the primary ones. See 1.12. |
 | `solana.failover`, `solana.confirm.poll_on_ws_drop` | off | Solana RPC failover for the proxy. See 1.13. |
+| `logs_by_block_hash`, `shutdown_drain_ms`, `transport_errors_as_internal` (proxy, top level) | `false`, `0`, `false` | `eth_getLogs` by block hash; drain on SIGTERM/SIGINT; a Solana node that gives no answer is `-32603`. See 1.14. |
 
 ### 1.1 `finalized_safe_tags`
 
@@ -323,6 +325,39 @@ solana:
 
 `poll_on_ws_drop` (with `mode: ws` and `on_ws_fail: poll`): when every websocket stream drops
 while a signature is awaited, a `getSignatureStatuses` poll also starts for it.
+
+### 1.14 `fill_block_fields`, `logs_by_block_hash`, `shutdown_drain_ms`, `transport_errors_as_internal`
+
+All four are proxy settings and all are off by default.
+
+`ethereum_storage.fill_block_fields` (`pg_storage` only; `EthereumBlockStorage::with_fill_block_fields`
+in this SDK) is computed when a block or receipt is read. Nothing stored changes and no reindex is
+needed.
+
+- A receipt's `logsBloom` is the bloom of its logs (addresses and topics).
+- A block with transactions has the `logsBloom` of all their logs (one more query), and
+  `transactionsRoot` and `receiptsRoot` set to `0x00..01`. These are markers, not tries: clients
+  such as go-ethereum only check a root against the empty-list root. The block hash is the Solana
+  blockhash and does not depend on them; the indexer and the block producers do not read them.
+- A block without transactions is unchanged.
+
+`logs_by_block_hash`: `eth_getLogs` with `blockHash` answers with the logs of exactly that block,
+with the address and topic filters. `blockHash` with `fromBlock` or `toBlock`, or a value that is
+not a 32-byte hex hash, is `-32602`. An unknown hash is `-32000 unknown block`. Off, `blockHash`
+is ignored and the latest block answers. Filters and subscriptions are not changed.
+
+`shutdown_drain_ms` (milliseconds, `0` = off): on SIGTERM or SIGINT the proxy stops accepting
+connections, lets the requests in progress and their sends finish, and exits `0` when they are
+done or when the time is up, logging what was left. While it is set, each send runs in its own
+task, so it finishes even if its client disconnects. `/healthz` (on `metrics_host`) answers `503`
+while draining. The container stop time must be longer than this value.
+
+`transport_errors_as_internal`: a connect error, timeout, io error, HTTP 5xx or HTTP 429 from the
+Solana node reaches the client as `-32603` `Solana node request failed`, with no `data`. Reverts,
+emulation errors, Solana program errors and JSON-RPC error answers from the node are unchanged.
+The cause is logged at `warn`, except for a handler that panicked on the request's own task
+(`eth_estimateGas`, for one): then only the panic line is logged, without the cause when
+`redact_panic_payloads` is on. Nothing is retried.
 
 ## 2. Price sources
 

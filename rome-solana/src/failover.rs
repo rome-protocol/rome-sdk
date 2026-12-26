@@ -289,6 +289,80 @@ pub fn transport_class(err: &ClientError) -> Option<&'static str> {
     }
 }
 
+/// True when the node could not be reached or gave no usable answer: a connect
+/// error, a timeout, an io error, HTTP 5xx or HTTP 429. A JSON-RPC error answer
+/// from the node (-32005 included) is an answer, so it is false.
+pub fn no_answer_from_node(err: &ClientError) -> bool {
+    if let ClientErrorKind::RpcError(RpcError::ForUser(text)) = err.kind() {
+        return no_answer_in_account_read(text);
+    }
+    match transport_class(err) {
+        Some("node_unhealthy") => false,
+        Some(_) => true,
+        None => {
+            let status = match err.kind() {
+                ClientErrorKind::Reqwest(e) => e.status(),
+                ClientErrorKind::Middleware(e) => {
+                    e.downcast_ref::<reqwest::Error>().and_then(|e| e.status())
+                }
+                _ => None,
+            };
+            status.is_some_and(|s| s.as_u16() == 429)
+        }
+    }
+}
+
+/// [`no_answer_from_node`] for an error that arrives only as the `Debug` text of
+/// an `RpcClientError`: a panic inside the emulator, or an emulation failure that
+/// was formatted into a message.
+pub fn no_answer_text(text: &str) -> bool {
+    if no_answer_in_account_read(text) {
+        return true;
+    }
+    let Some((_, error)) = text.split_once("RpcClientError(") else {
+        return false;
+    };
+    let Some((_, kind)) = error.split_once("kind: ") else {
+        return false;
+    };
+    if kind.starts_with("Io(") {
+        return true;
+    }
+    let Some(inner) = kind.strip_prefix("Reqwest(reqwest::Error { kind: ") else {
+        return false;
+    };
+    match inner.strip_prefix("Status(") {
+        Some(status) => {
+            let digits: String = status.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u16>().is_ok_and(|c| c == 429 || c >= 500)
+        }
+        None => !inner.starts_with("Builder") && !inner.starts_with("Redirect"),
+    }
+}
+
+/// `solana-rpc-client` turns every failed `getAccountInfo` into the text
+/// `AccountNotFound: pubkey=..: <cause>`, and that is how the emulator reads one
+/// account (see [`crate::account_reads`]). The cause is then only text: a request
+/// that got no answer, or an HTTP 5xx or 429. An account that does not exist has
+/// no cause, and a JSON-RPC error answer starts with `RPC response error`.
+fn no_answer_in_account_read(text: &str) -> bool {
+    let Some((_, rest)) = text.split_once("AccountNotFound: pubkey=") else {
+        return false;
+    };
+    let Some((_, cause)) = rest.split_once(": ") else {
+        return false;
+    };
+    [
+        "error sending request",
+        "request or response body error",
+        "error decoding response body",
+        "HTTP status server error",
+        "HTTP status client error (429",
+    ]
+    .iter()
+    .any(|start| cause.starts_with(start))
+}
+
 fn io_class(e: &std::io::Error) -> &'static str {
     if e.kind() == std::io::ErrorKind::TimedOut {
         "timeout"

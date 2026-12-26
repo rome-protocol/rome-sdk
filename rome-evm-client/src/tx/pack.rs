@@ -239,15 +239,32 @@ where
     use futures::FutureExt;
     match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
         Ok(res) => res,
-        Err(_payload) => {
-            // Fixed category only: nothing derived from the panic payload is
-            // logged or returned (it can carry the upstream RPC URL + key).
+        Err(payload) => {
+            // Fixed category only: no text of the panic payload is logged or
+            // returned (it can carry the upstream RPC URL + key).
             tracing::error!(
                 "send leg panicked (upstream account read or emulator error); \
                  answered with a retryable error"
             );
-            Err(crate::error::RomeEvmError::Custom(PACK_PANIC_USER_MSG.to_string()))
+            Err(pack_panic_error(no_answer_panic(payload.as_ref())))
         }
+    }
+}
+
+/// Whether a panic came from a Solana node that gave no answer. The payload is
+/// only tested, never kept.
+fn no_answer_panic(payload: &(dyn std::any::Any + Send)) -> bool {
+    payload
+        .downcast_ref::<String>()
+        .is_some_and(|text| rome_solana::failover::no_answer_text(text))
+}
+
+fn pack_panic_error(no_answer: bool) -> crate::error::RomeEvmError {
+    let message = PACK_PANIC_USER_MSG.to_string();
+    if no_answer {
+        crate::error::RomeEvmError::SolanaTransport(message)
+    } else {
+        crate::error::RomeEvmError::Custom(message)
     }
 }
 
@@ -272,10 +289,29 @@ where
     E: OverlayEmulator + Send + 'static,
     M: Fn(&[Instruction]) -> usize + Send + 'static,
 {
+    build_pack_on_blocking_pool(emulator, overlay, txs, measure, limits)
+        .await
+        .map_err(|_| PACK_PANIC_USER_MSG.to_string())
+}
+
+/// [`build_pack_blocking`], with the failure as the error `send_pack` returns.
+#[cfg(feature = "emulator-inproc")]
+pub(crate) async fn build_pack_on_blocking_pool<E, M>(
+    emulator: E,
+    overlay: OverlayStore,
+    txs: Vec<Vec<u8>>,
+    measure: M,
+    limits: PackLimits,
+) -> Result<BuiltPack, crate::error::RomeEvmError>
+where
+    E: OverlayEmulator + Send + 'static,
+    M: Fn(&[Instruction]) -> usize + Send + 'static,
+{
     tokio::task::spawn_blocking(move || build_pack(&emulator, &overlay, &txs, measure, &limits))
         .await
         .map_err(|e| {
-            if e.is_panic() {
+            let panicked = e.is_panic();
+            if panicked {
                 tracing::error!(
                     "pack emulation panicked (upstream account read or emulator error); \
                      group answered with retryable error"
@@ -285,7 +321,7 @@ where
                     "pack emulation task did not complete; group answered with retryable error"
                 );
             }
-            PACK_PANIC_USER_MSG.to_string()
+            pack_panic_error(panicked && no_answer_panic(e.into_panic().as_ref()))
         })
 }
 

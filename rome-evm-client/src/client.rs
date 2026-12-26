@@ -26,7 +26,7 @@ use {
     std::sync::Arc,
 };
 #[cfg(feature = "emulator-inproc")]
-use crate::{emulator_backend::InprocEmulator, AccountStorage};
+use crate::{emulator_backend::InprocEmulator, read_watch::ReadWatch, AccountStorage};
 
 const MAX_FEE_HISTORY_BLOCKS: u64 = 1000;
 
@@ -494,17 +494,19 @@ impl RomeEVMClient {
         acc_storage: Arc<dyn AccountStorage>,
         ed25519_ix: Option<Instruction>,
     ) -> ProgramResult<Emulation> {
-        let report = emulator::emulate(
-            program_id,
-            &data,
-            payer,
-            acc_storage,
-            ed25519_ix
-        )?;
-        check_exit_reason(&report)?;
-        check_accounts_len(&report)?;
+        // A precompile turns a failed read into a revert: the reads tell a node
+        // failure apart.
+        let watch = ReadWatch::new(acc_storage);
+        let storage: Arc<dyn AccountStorage> = watch.clone();
+        let report = emulator::emulate(program_id, &data, payer, storage, ed25519_ix)
+            .map_err(RomeEvmError::from)
+            .and_then(|report| {
+                check_exit_reason(&report)?;
+                check_accounts_len(&report)?;
+                Ok(report)
+            });
 
-        Ok(report)
+        report.map_err(|e| e.after_reads(watch.unanswered()))
     }
 
     /// Get the solana tower
